@@ -40,13 +40,14 @@ async def lifespan(app: FastAPI):
         await client.aclose()
     if cbso:
         await cbso.aclose()
-    await graph.close_driver()
+    await graph.close_store()
 
 
 app = FastAPI(
     title="OpenABox",
     description=(
-        "Local Belgian company graph, backed by the CBE register and Neo4j.\n\n"
+        "Local Belgian company graph, backed by the CBE register and an "
+        "embedded Relate store.\n\n"
         f"{__copyright__}. MIT licensed. {__disclaimer__} The data comes from "
         "third-party registers and carries no accuracy guarantee either."
     ),
@@ -108,7 +109,7 @@ async def health():
         "license_url": __license_url__,
         "copyright": __copyright__,
         "disclaimer": __disclaimer__,
-        "neo4j": counts[0] if counts else {},
+        "graph": counts[0] if counts else {},
         "cbe_api_key_configured": bool(config.cbe_api_key()),
         "rate_limit": _client().rate_limit,
     }
@@ -451,9 +452,9 @@ async def shareholders(
     """Shareholders, directors and participations from the latest filing.
 
     Cache-first, on the same principle as the CBE endpoints: the NBB is asked
-    once per company and the answer is then served from Neo4j. That is not only
-    a speed matter — the Consult portal's terms rule out systematic downloading,
-    so re-fetching on every page view would be a misuse of it.
+    once per company and the answer is then served from the local graph. That
+    is not only a speed matter — the Consult portal's terms rule out systematic
+    downloading, so re-fetching on every page view would be a misuse of it.
     """
     cbe_number = _clean_cbe(cbe_number)
 
@@ -723,18 +724,21 @@ async def browse_export(
 
 @app.post("/api/cypher")
 async def run_cypher(request: CypherRequest):
-    """Run an arbitrary Cypher query in a read transaction.
+    """Run an arbitrary Cypher query, read-only.
 
-    Read-only is enforced by the server via the transaction access mode, so a
-    stray write clause fails at the database rather than relying on us to
-    pattern-match dangerous keywords.
+    Read-only is enforced by the engine rather than by pattern-matching the
+    query text: the statement runs in a transaction that is always rolled
+    back, so a stray write clause changes nothing even though it parsed. See
+    graph.run_console.
 
     Returns both a tabular projection and a graph projection, so the console
     can render whichever suits what the query returned.
     """
     try:
-        records = await graph.run_read(request.query, **request.params)
+        records = await graph.run_console(request.query, **request.params)
     except Exception as exc:
+        # Covers both a bad query and graph.WriteRefused: either way the
+        # console gets the reason back and the graph is untouched.
         raise HTTPException(status_code=400, detail=str(exc))
     return {"records": records, "graph": graph.collect_graph(records)}
 

@@ -3,6 +3,75 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.10.0] — 2026-11-26
+
+### Changed
+- **The graph is embedded. One container instead of two.** The Neo4j service is
+  gone; the store is now [Relate](https://relatedb.ai), which runs in-process
+  inside the API via `relate-db`. There is no database server to operate, no
+  Bolt port, no password, no APOC install and no JVM to size. A store of 50,000
+  companies with both fulltext indexes measured ~90 MB resident, against the
+  2 GB heap plus 1 GB page cache the old stack reserved before answering a
+  single query — so the stated requirement drops from ~3 GB of RAM to ~300 MB.
+- `docker-compose.yml` publishes one service. `neo4j-data` and `neo4j-logs` are
+  replaced by a single `relate-data` volume holding the store as a plain
+  directory, which is also the only thing left to back up.
+- `NEO4J_PASSWORD`, `NEO4J_HTTP_PORT`, `NEO4J_BOLT_PORT`, `NEO4J_HEAP_MAX`,
+  `NEO4J_HEAP_INITIAL` and `NEO4J_PAGECACHE` are no longer read. `RELATE_DATABASE`
+  replaces `NEO4J_URI`/`NEO4J_USER`/`NEO4J_PASSWORD` and defaults to
+  `/data/graph`.
+- `GET /health` reports graph counts under `graph` rather than `neo4j`. The UI
+  reads the new key; nothing else in the response changed.
+- The Cypher console's read-only guarantee is now enforced by the engine
+  differently, and the UI hint says so. Neo4j refused writes in a read
+  transaction; Relate embedded has no such mode, so `graph.run_console` runs
+  every statement in an explicit transaction and **always rolls it back**, then
+  reads the statement's own counters to decide whether it wrote. A write
+  returns HTTP 400 naming the counters that fired, and changes nothing. The
+  guarantee was verified against `CREATE`, `DETACH DELETE`, a bulk `SET`,
+  relationship `DELETE`, `DROP CONSTRAINT`, `DROP INDEX`, `CREATE INDEX` and
+  `CREATE CONSTRAINT` — all contained. Still no keyword blocklisting.
+- Ingestion's multi-statement writes moved from `session.execute_write` to
+  `graph.run_write_tx`, which keeps the same atomicity: a company and its
+  addresses, cities, forms and establishments still land together or not at
+  all.
+
+### Removed
+- **The Neo4j Browser.** There is no database UI on port 7474 any more. The
+  graph is queried from the Cypher console in the app, or read-only from a
+  shell against the store directory — see *Inspecting the graph from a shell*
+  in the README.
+- `uvicorn --reload` in the container, and any `--workers` above 1. Relate
+  grants one writer lease per store, so a second process in the container fails
+  to open the graph with `storage locked`. The code is still bind-mounted, so a
+  deploy is `git pull` plus `docker compose restart api` — one command instead
+  of none.
+- The `neo4j` Python driver, replaced by `relate-db==1.3.0`. Its manylinux
+  wheels mean the image still builds without a compiler.
+
+### Added
+- `api/tests/test_graph.py` — 11 tests over the new store layer: schema
+  application and re-application, `MERGE` idempotency, fulltext search,
+  `to_jsonable` for nodes, relationships and paths, the `elementId()`
+  round-trip that `/api/graph/expand` depends on, transaction atomicity on
+  failure, and the console write-guard across all eight write shapes. The
+  suite previously had no coverage of the storage layer at all.
+- An upgrade path in the README for anyone with a populated `neo4j-data`
+  volume, using `relate pull`.
+
+### Notes
+- Relate keeps the whole graph and its indexes in memory, with no paging or
+  spill to disk. At this app's scale that is the point rather than a problem,
+  but it is a hard ceiling where Neo4j's was soft.
+- Database access is serialised through one connection on one thread, because
+  only one connection may hold a store even within a single process. For a
+  single-user tool that is an acceptable trade; it does mean one slow query
+  delays the next.
+- Verified end to end against the live NBB: five filings ingested into a fresh
+  embedded store, 43 companies, 11 external entities, three people, 36
+  participations and 13 shareholdings, with re-ingestion leaving node and
+  relationship counts unchanged — so ingestion is still idempotent.
+
 ## [0.9.0] — 2026-08-16
 
 ### Added

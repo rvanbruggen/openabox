@@ -1,17 +1,19 @@
 # OpenABox
 
 A self-hosted Belgian company lookup and graph exploration tool. Data comes from
-the CBE/KBO register via [cbeapi.be](https://cbeapi.be), is cached in a Neo4j
-instance you run yourself, and is explored from there — the API is not
-re-queried for records already held.
+the CBE/KBO register via [cbeapi.be](https://cbeapi.be), is cached in an
+embedded graph store you run yourself, and is explored from there — the API is
+not re-queried for records already held.
 
-Everything runs in two containers on your own machine or network: nothing is
-sent anywhere except the register lookups themselves, and the graph never leaves
-the host you put it on. See [Installation](#installation) to get it running.
+Everything runs in a single container on your own machine or network: the graph
+is [Relate](https://relatedb.ai), which runs inside the application process, so
+there is no database server to operate. Nothing is sent anywhere except the
+register lookups themselves, and the graph never leaves the host you put it on.
+See [Installation](#installation) to get it running.
 
 ## Version
 
-**0.9.0** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
+**0.10.0** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
 
 The version is defined once, in [`api/app/version.py`](api/app/version.py), and
 everything else reads it from there:
@@ -21,19 +23,19 @@ everything else reads it from there:
 | `GET /health` | `version` field |
 | `GET /docs` (OpenAPI) | FastAPI `version` |
 | Web UI header | fetched from `/health`, never hardcoded |
-| Git | annotated tag `v0.9.0` |
+| Git | annotated tag `v0.10.0` |
 
 The licence follows the same route — `__license__` in the same file, reported
 by `/health`, rendered in `/docs` and in the UI footer.
 
 Nothing duplicates the string, so the UI cannot drift from the backend that is
-actually running — if the header says `v0.9.0`, that is the code answering.
+actually running — if the header says `v0.10.0`, that is the code answering.
 
 ## Status
 
 | Component | State |
 |---|---|
-| Docker Compose stack (Neo4j + API) | Verified |
+| Single-container stack (embedded Relate) | Verified |
 | CBE API client | Verified against the live API |
 | Address + city canonicalisation | 17 unit tests passing; verified on live register data |
 | Graph schema + ingestion | Verified — provenance set, shared-address merging confirmed |
@@ -62,7 +64,7 @@ filing leaves the edge count unchanged, so ingestion is idempotent.
 | | |
 |---|---|
 | Docker Engine with Compose v2.24 or newer | `docker compose version` — v2.24 (Jan 2024) is where the optional `.env` support used here landed |
-| ~3 GB of free RAM | Neo4j is configured for a 2 GB heap plus a 1 GB page cache; both are tunable, see below |
+| ~300 MB of free RAM | Relate holds the graph and its indexes in memory. A store of 50,000 companies measured ~90 MB; budget headroom for the Python process on top |
 | A CBE API key | Free from [cbeapi.be](https://cbeapi.be). Without one the stack still starts, but no new company can be looked up |
 
 Nothing else is needed on the host: there is no Python, Node or build toolchain
@@ -76,12 +78,9 @@ cd openabox
 cp .env.example .env
 ```
 
-Open `.env` and set at least these two:
-
-- `CBE_API_KEY` — your key from cbeapi.be.
-- `NEO4J_PASSWORD` — **change it before the first start.** Neo4j bakes the
-  password into the database on its first run, so changing it later means
-  wiping the volume as well.
+Open `.env` and set `CBE_API_KEY` to your key from cbeapi.be. There is no
+database password to choose: the store is a directory on a volume, reachable
+only by the process that owns it.
 
 Then bring the stack up:
 
@@ -89,9 +88,9 @@ Then bring the stack up:
 docker compose up -d --build
 ```
 
-The first start takes a minute or so: Neo4j has to initialise its store and
-install APOC, and the API waits for the database to report healthy before it
-starts. Watch it with `docker compose logs -f`, or check it is up with:
+The first start takes a few seconds: the API opens the store, applies the
+schema and begins serving. There is no database to wait for. Watch it with
+`docker compose logs -f`, or check it is up with:
 
 ```bash
 curl http://localhost:8000/health
@@ -103,7 +102,10 @@ curl http://localhost:8000/health
 |---|---|
 | Web UI | `http://localhost:8000/` |
 | API docs (OpenAPI) | `http://localhost:8000/docs` |
-| Neo4j Browser | `http://localhost:7474/` (user `neo4j`, the password from your `.env`) |
+
+There is no separate database browser any more. The graph is queried from the
+**Cypher console** in the UI, or from a shell against the store directly — see
+[Inspecting the graph from a shell](#inspecting-the-graph-from-a-shell).
 
 Running the stack on a different machine on your network — a NAS, a home
 server, a VM — changes nothing but the hostname: use that machine's address or
@@ -118,15 +120,13 @@ Everything is set through `.env`, which Docker Compose reads automatically.
 | Variable | Default | What it does |
 |---|---|---|
 | `CBE_API_KEY` | — | Key for the CBE/KBO register |
-| `NEO4J_PASSWORD` | `openabox-local` | Database password, fixed at first start |
-| `OPENABOX_BIND` | `0.0.0.0` | Interface the containers publish on. `127.0.0.1` keeps the stack to the host itself |
+| `OPENABOX_BIND` | `0.0.0.0` | Interface the container publishes on. `127.0.0.1` keeps the stack to the host itself |
 | `OPENABOX_API_PORT` | `8000` | Host port for the API and UI |
-| `NEO4J_HTTP_PORT` / `NEO4J_BOLT_PORT` | `7474` / `7687` | Host ports for Neo4j |
 | `CBSO_SUBSCRIPTION_KEY` | — | Optional NBB web-services key; see [Rate limits](#rate-limits-and-why-the-cache-matters-here) |
 | `OPENABOX_CACHE_TTL_DAYS` | `90` | How long a company record is trusted |
 | `OPENABOX_CBSO_TTL_DAYS` | `180` | How long ownership and financial data are trusted |
 | `OPENABOX_LANG` | `nl` | Language for register labels (`nl`, `fr`, `de`) |
-| `NEO4J_HEAP_MAX`, `NEO4J_HEAP_INITIAL`, `NEO4J_PAGECACHE` | `2G`, `1G`, `1G` | Lower these on a small host |
+| `RELATE_DATABASE` | `/data/graph` | Where the store lives inside the container. Rarely worth changing |
 
 After changing `.env`, apply it with `docker compose up -d`.
 
@@ -178,26 +178,71 @@ restart covers those too. In the browser, hard-reload (⇧⌘R / Ctrl-F5) after 
 UI change: the stylesheet and script are served without cache-busting, so a
 normal reload can leave you looking at the previous version's assets.
 
+### Upgrading from the two-container version
+
+Up to 0.9.0 the graph lived in a Neo4j container. From 0.10.0 it is embedded,
+so the old `neo4j-data` volume is no longer read by anything.
+
+The simplest upgrade is to **start over**, because the graph is a cache and
+every record in it is re-fetchable:
+
+```bash
+docker compose down -v        # drops the old neo4j-data and neo4j-logs volumes
+git pull
+docker compose up -d --build
+```
+
+To carry the existing graph across instead, copy it out of Neo4j before
+removing it. `relate pull` reads Neo4j's HTTP Query API v2, so bring the old
+stack up one last time and point it at the new store:
+
+```bash
+docker compose -f docker-compose.yml up -d neo4j      # from the 0.9.0 checkout
+NEO4J_URI=http://localhost:7474 NEO4J_USERNAME=neo4j NEO4J_PASSWORD=<your password> \
+relate pull --database ./graph-import \
+  --query 'MATCH (n) RETURN n; MATCH (n)-[r]->(m) RETURN n, r, m'
+```
+
+Two statements, not one: `MATCH (n)-[r]->(m)` alone would silently drop every
+node that has no relationships yet. Then move `./graph-import` into the
+`relate-data` volume as `graph`, and start the new stack. `pull` skips the
+fulltext indexes with a warning — that is harmless, since the app recreates
+every index at startup.
+
 ### Stopping and removing
 
 ```bash
 docker compose down       # stop; the graph is kept
-docker compose down -v    # stop and delete the database volumes as well
+docker compose down -v    # stop and delete the graph volume as well
 ```
 
-The cached graph lives in the `neo4j-data` volume. Back it up with a Neo4j dump
-or by archiving the volume — nothing in it is recoverable from this repo, only
-by re-querying the registers.
+The cached graph lives in the `relate-data` volume, as a plain directory. Back
+it up by archiving the volume while the stack is stopped — nothing in it is
+recoverable from this repo, only by re-querying the registers.
+
+### Inspecting the graph from a shell
+
+The store is a directory, which Relate allows to be opened read-only alongside
+the running writer, so the graph can be queried without stopping the API:
+
+```bash
+docker compose exec api python -c "import relate; print(relate.connect('/data/graph', read_only=True).execute('MATCH (n) RETURN labels(n)[0] AS label, count(n) AS n ORDER BY label').fetchall())"
+```
+
+A read-only connection is a snapshot taken when it opens, so open a fresh one
+to see anything ingested since. Do not open the store writable from a second
+process: the API holds the only writer lease, and the attempt fails with
+`storage locked`.
 
 ### Troubleshooting
 
 | Symptom | Cause |
 |---|---|
-| `Bind for 0.0.0.0:8000 failed: port is already allocated` | Something else holds the port — set `OPENABOX_API_PORT` (or the Neo4j ones) to something free |
-| API restarts, logs show it cannot authenticate to Neo4j | `NEO4J_PASSWORD` was changed after the first start. Either put the original back or run `docker compose down -v` and start over |
+| `Bind for 0.0.0.0:8000 failed: port is already allocated` | Something else holds the port — set `OPENABOX_API_PORT` to something free |
+| API fails to start with `storage locked: /data/graph` | Another process holds the store — usually a container that did not exit cleanly. `docker compose down`, then up again. Never run the API with `--reload` or with `--workers` above 1 |
 | Lookups fail with an auth error from the register | `CBE_API_KEY` is missing or wrong; confirm with `docker compose exec api env \| grep CBE` |
 | `additional property required is not allowed` on `docker compose up` | Compose is older than v2.24 — upgrade it, or delete the `required: false` line and always keep a `.env` present |
-| Neo4j exits during startup on a small host | Lower `NEO4J_HEAP_MAX` and `NEO4J_PAGECACHE` |
+| The container is killed as the graph grows | Relate keeps the whole graph in memory, with no spill to disk. Raise the container's memory limit, or wipe the store and re-ingest only what you need |
 
 ### Tests
 
@@ -223,7 +268,7 @@ that an unknown column or sort key is rejected rather than interpolated.
 
 ## Architecture
 
-Two containers on your host, three read-only sources on the internet, and one
+One container on your host, three read-only sources on the internet, and one
 rule connecting them: **a remote source is asked once, and everything after
 that is answered from your own graph.**
 
@@ -239,20 +284,22 @@ that is answered from your own graph.**
   │  │   cbe_client · cbso_client  │      │                    quota-limited
   │  │   xbrl · financials         │      │     ┌──────────────────────────┐
   │  │   ingest · browse           │──────┼────▶│  NBB Central Balance     │
-  │  └─────────────────────────────┘      │     │  Sheet Office            │
-  │            │ Bolt                     │     │   shareholders·directors │
-  │            ▼                          │     │   participations·figures │
-  │  ┌─────────────────────────────┐      │     └──────────────────────────┘
-  │  │  Neo4j container            │      │
-  │  │   the cache and the answer  │      │     Nothing else is contacted.
-  │  │   volume: neo4j-data        │      │     Nothing is ever sent out
+  │  │                             │      │     │  Sheet Office            │
+  │  │  ┌───────────────────────┐  │      │     │   shareholders·directors │
+  │  │  │  Relate, in-process   │  │      │     │   participations·figures │
+  │  │  │   the cache and the   │  │      │     └──────────────────────────┘
+  │  │  │   answer              │  │      │
+  │  │  │   volume: relate-data │  │      │     Nothing else is contacted.
+  │  │  └───────────────────────┘  │      │     Nothing is ever sent out
   │  └─────────────────────────────┘      │     except the lookup itself.
   └───────────────────────────────────────┘
 ```
 
 The browser talks only to the API container, on the origin it was served from —
 there is no base URL to configure and no third-party asset to fetch. The API
-container is the only thing that talks to the outside world.
+container is the only thing that talks to the outside world, and the graph is a
+library inside it rather than a service beside it: no port, no password, and no
+network hop between the application and its data.
 
 ### What each source supplies
 
@@ -274,9 +321,9 @@ because the underlying data changes at different rates.
 | Step | What happens |
 |---|---|
 | 1 | The UI calls the API. Nothing is fetched remotely yet. |
-| 2 | The API asks Neo4j. A hit that is still inside its TTL is returned, tagged `source: cache`. |
+| 2 | The API asks the embedded store. A hit that is still inside its TTL is returned, tagged `source: cache`. |
 | 3 | On a miss — or when **live** is ticked — the remote source is called. |
-| 4 | The response is written to Neo4j with provenance, then returned, tagged with the source it came from. |
+| 4 | The response is written to the store with provenance, then returned, tagged with the source it came from. |
 
 Ticking **live** skips step 2 for register lookups. It does not skip people or
 shareholdings: those exist only in filings already ingested, so there is no
@@ -349,8 +396,8 @@ Three ways out of the same graph, all read-only:
 - The **graph canvas** — a company's neighbourhood, expanded a node at a time.
 - The **table browser** — any entity or edge type as sortable, filterable rows,
   with CSV export.
-- The **Cypher console** — arbitrary queries, run in a Neo4j **read
-  transaction**, so read-only is enforced by the database rather than by
+- The **Cypher console** — arbitrary queries, run in a transaction that is
+  **always rolled back**, so read-only is enforced by the engine rather than by
   pattern-matching for dangerous keywords.
 
 The browse endpoint builds its Cypher as a string, because Cypher cannot
@@ -641,8 +688,17 @@ which is what stops a cache miss being indistinguishable from a company that
 genuinely has no establishments. TTL defaults to 90 days
 (`OPENABOX_CACHE_TTL_DAYS`); `?refresh=true` forces a re-fetch.
 
-The Cypher endpoint runs queries in a **read transaction**, so read-only is
-enforced by Neo4j itself rather than by keyword blocklisting.
+The Cypher endpoint runs every query inside an explicit transaction that is
+**always rolled back**, so read-only is enforced by the engine rather than by
+keyword blocklisting. A write clause parses and executes, then vanishes: the
+statement's own counters are what reveal it, and the console reports which
+counters fired instead of returning rows it has just discarded. The guarantee
+covers schema statements too — `DROP CONSTRAINT` is contained exactly as
+`DETACH DELETE` is, which matters because a dropped uniqueness constraint
+would not break anything visibly, it would just let the next ingest duplicate
+a company. See `run_console` in [`graph.py`](api/app/graph.py), and
+`test_console_refuses_and_contains_every_write` in
+[`test_graph.py`](api/tests/test_graph.py), which pins all eight shapes.
 
 ## Licence
 

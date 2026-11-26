@@ -160,7 +160,8 @@
   <section id="console-wrap">
     <div id="console-bar">
       <button id="console-toggle" aria-expanded="false">Cypher console</button>
-      <span class="hint">read-only — enforced by Neo4j, not by keyword filtering</span>
+      <span class="hint">read-only — every statement runs in a transaction that is
+        rolled back, not filtered by keyword</span>
     </div>
     <div id="console-body" hidden>
       <div id="saved-queries"></div>

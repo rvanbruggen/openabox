@@ -1536,7 +1536,7 @@ async function refreshQuota() {
   try {
     const health = await api('/health');
     const rl = health.rate_limit || {};
-    const counts = health.neo4j || {};
+    const counts = health.graph || {};
     const remaining = rl['x-ratelimit-remaining'];
     // Read the version from the server rather than hardcoding it here, so the
     // UI cannot drift from the running backend.

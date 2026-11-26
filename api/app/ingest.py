@@ -10,8 +10,6 @@ already holds.
 
 import logging
 
-import neo4j
-
 from . import graph
 from .address import address_key, address_properties, city_key, city_properties
 from .identity import external_key, person_key
@@ -137,14 +135,12 @@ async def ingest_company(payload: dict) -> str | None:
         "source": SOURCE,
     }
 
-    driver = await graph.get_driver()
-    async with driver.session() as session:
-        await session.execute_write(_write_company, params)
+    await graph.run_write_tx(_write_company, params)
     return cbe_number
 
 
-async def _write_company(tx, p: dict) -> None:
-    await tx.run(
+def _write_company(tx, p: dict) -> None:
+    tx.run(
         """
         MERGE (c:Company {cbe_number: $cbe_number})
         SET c += $props,
@@ -156,7 +152,7 @@ async def _write_company(tx, p: dict) -> None:
     )
 
     if p["addr_key"]:
-        await tx.run(
+        tx.run(
             """
             MATCH (c:Company {cbe_number: $cbe_number})
             MERGE (a:Address {key: $addr_key})
@@ -181,7 +177,7 @@ async def _write_company(tx, p: dict) -> None:
         )
 
     if p["form_code"]:
-        await tx.run(
+        tx.run(
             """
             MATCH (c:Company {cbe_number: $cbe_number})
             MERGE (f:JuridicalForm {code: $form_code})
@@ -193,7 +189,7 @@ async def _write_company(tx, p: dict) -> None:
         )
 
     if p["situation_code"]:
-        await tx.run(
+        tx.run(
             """
             MATCH (c:Company {cbe_number: $cbe_number})
             MERGE (s:JuridicalSituation {code: $situation_code})
@@ -204,7 +200,7 @@ async def _write_company(tx, p: dict) -> None:
         )
 
     if p["nace"]:
-        await tx.run(
+        tx.run(
             """
             MATCH (c:Company {cbe_number: $cbe_number})
             UNWIND $nace AS n
@@ -220,7 +216,7 @@ async def _write_company(tx, p: dict) -> None:
         )
 
     if p["establishments"]:
-        await tx.run(
+        tx.run(
             """
             MATCH (c:Company {cbe_number: $cbe_number})
             UNWIND $establishments AS e
@@ -430,9 +426,7 @@ async def ingest_deposit(
         "source": CBSO_SOURCE,
     }
 
-    driver = await graph.get_driver()
-    async with driver.session() as session:
-        await session.execute_write(_write_deposit, params, plan["batches"])
+    await graph.run_write_tx(_write_deposit, params, plan["batches"])
 
     written = {
         f"{rel}:{kind}": len(rows) for (rel, _, kind), rows in plan["batches"].items()
@@ -446,8 +440,8 @@ async def ingest_deposit(
     return {"written": written, "skipped": len(plan["skipped"])}
 
 
-async def _write_deposit(tx, p: dict, batches: dict) -> None:
-    await tx.run(
+def _write_deposit(tx, p: dict, batches: dict) -> None:
+    tx.run(
         """
         MERGE (c:Company {cbe_number: $cbe_number})
         ON CREATE SET c._hydrated = false, c._source = $source
@@ -466,7 +460,7 @@ async def _write_deposit(tx, p: dict, batches: dict) -> None:
         if kind == "company":
             # `ON CREATE` only: a company already hydrated from the CBE register
             # must keep its authoritative name and stay hydrated.
-            await tx.run(
+            tx.run(
                 f"""
                 MATCH (c:Company {{cbe_number: $cbe_number}})
                 UNWIND $rows AS row
@@ -482,7 +476,7 @@ async def _write_deposit(tx, p: dict, batches: dict) -> None:
                 **params,
             )
         elif kind == "person":
-            await tx.run(
+            tx.run(
                 f"""
                 MATCH (c:Company {{cbe_number: $cbe_number}})
                 UNWIND $rows AS row
@@ -515,7 +509,7 @@ async def _write_deposit(tx, p: dict, batches: dict) -> None:
         else:
             # Foreign and unidentified parties get their own key namespace but
             # keep the Company label, so existing traversals still reach them.
-            await tx.run(
+            tx.run(
                 f"""
                 MATCH (c:Company {{cbe_number: $cbe_number}})
                 UNWIND $rows AS row

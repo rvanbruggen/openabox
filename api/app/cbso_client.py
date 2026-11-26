@@ -12,7 +12,7 @@ deliberate one:
   or mass - consultation or downloading of files", and the NBB reserves the
   right to block access without warning. That is compatible with OpenABox only
   because the app is cache-first: one fetch per company on first lookup, then
-  served from Neo4j. Do not batch-crawl through this client.
+  served from the local graph. Do not batch-crawl through this client.
 
 * **The official web services** (`ws.cbso.nbb.be`) are the sanctioned route and
   the "Authentic Data Query" product is free of charge, but access requires a

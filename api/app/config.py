@@ -21,9 +21,12 @@ CBSO_WS_URL = "https://ws.cbso.nbb.be"
 # a correction.
 CBSO_CACHE_TTL_DAYS = int(os.environ.get("OPENABOX_CBSO_TTL_DAYS", "180"))
 
-NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://localhost:7687")
-NEO4J_USER = os.environ.get("NEO4J_USER", "neo4j")
-NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "openabox-local")
+# Where the embedded Relate store lives. A directory, not a single .rl file:
+# the single-file format refuses to be opened at all while a writer holds it,
+# which would make `relate query` against a running stack impossible. A
+# directory store allows read-only opens alongside the writer, so the graph
+# stays inspectable from a shell without stopping the API.
+RELATE_DATABASE = os.environ.get("RELATE_DATABASE", "/data/graph")
 
 
 def cbe_api_key() -> str | None:

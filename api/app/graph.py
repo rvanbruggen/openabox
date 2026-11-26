@@ -1,18 +1,41 @@
-"""Neo4j connection, schema, and result serialisation."""
+"""Relate store connection, schema, and result serialisation.
 
+The graph is embedded. Relate runs inside this process, so there is no
+database server to reach, no second container to run, and no bolt URI to
+configure — the store is a directory on disk, opened at startup.
+
+Two properties of an embedded Relate connection shape everything in this
+module, and both were established by testing rather than assumption:
+
+1. **A connection is thread-affine.** Used from any thread other than the one
+   that opened it, it raises `ProgrammingError ... connections are
+   thread-affine`.
+2. **Only one connection may hold a store at a time**, even inside a single
+   process. A second `relate.connect()` on the same path fails with
+   `storage locked`.
+
+Together those mean the store is owned by exactly one thread and every call
+from the event loop hops onto it. `_executor` is that thread: a pool of one.
+This serialises database access, which is the deliberate trade for dropping a
+2 GB JVM — one user's queries do not contend, and the alternative (a pool of
+connections) is not available at any price.
+
+Because the process holds the only writer lease, the API must run as a single
+process: no `uvicorn --reload` (its reloader and worker are two processes) and
+no `--workers` above 1. The second one to start would get `storage locked`.
+"""
+
+import asyncio
+import concurrent.futures
 import logging
 from datetime import date, datetime
 
-import neo4j
-from neo4j import AsyncGraphDatabase
-from neo4j.time import Date, DateTime
-from neo4j.graph import Node, Path, Relationship
+import relate
+from relate import Node, Path, Relationship
 
 from . import config
 
 logger = logging.getLogger(__name__)
-
-_driver: neo4j.AsyncDriver | None = None
 
 # Constraints double as the uniqueness guarantee that makes MERGE-based
 # ingestion idempotent, so re-ingesting a company never duplicates nodes.
@@ -66,55 +89,177 @@ SCHEMA_STATEMENTS = [
     "FOR (p:Person) ON EACH [p.name, p.first_name, p.last_name]",
 ]
 
+# Every counter Relate reports that means the statement changed something. Used
+# to tell a reading query from a writing one — see run_console.
+_WRITE_COUNTERS = (
+    "nodes_created",
+    "nodes_deleted",
+    "relationships_created",
+    "relationships_deleted",
+    "properties_set",
+    "labels_added",
+    "labels_removed",
+    "indexes_added",
+    "indexes_removed",
+    "constraints_added",
+    "constraints_removed",
+)
 
-async def get_driver() -> neo4j.AsyncDriver:
-    global _driver
-    if _driver is None:
-        _driver = AsyncGraphDatabase.driver(
-            config.NEO4J_URI,
-            auth=(config.NEO4J_USER, config.NEO4J_PASSWORD),
+_executor: concurrent.futures.ThreadPoolExecutor | None = None
+_conn: "relate.Connection | None" = None
+
+
+class WriteRefused(RuntimeError):
+    """A query submitted as read-only tried to change the graph."""
+
+
+def _get_executor() -> concurrent.futures.ThreadPoolExecutor:
+    global _executor
+    if _executor is None:
+        # max_workers=1 is load-bearing, not a tuning choice: it is what
+        # guarantees every statement runs on the one thread that owns the
+        # connection.
+        _executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="relate"
         )
-    return _driver
+    return _executor
 
 
-async def close_driver() -> None:
-    global _driver
-    if _driver is not None:
-        await _driver.close()
-        _driver = None
+def _connection() -> "relate.Connection":
+    """The store handle. Only ever called on the executor's single thread."""
+    global _conn
+    if _conn is None:
+        _conn = relate.connect(config.RELATE_DATABASE)
+        logger.info("Opened Relate store at %s", config.RELATE_DATABASE)
+    return _conn
+
+
+async def _on_db_thread(fn):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_executor(), fn)
+
+
+async def close_store() -> None:
+    global _executor, _conn
+
+    def _close():
+        global _conn
+        if _conn is not None:
+            _conn.close()
+            _conn = None
+
+    if _executor is not None:
+        await _on_db_thread(_close)
+        _executor.shutdown(wait=True)
+        _executor = None
 
 
 async def init_schema() -> None:
-    driver = await get_driver()
-    async with driver.session() as session:
+    def _work():
+        conn = _connection()
         for statement in SCHEMA_STATEMENTS:
-            await session.run(statement)
+            conn.execute(statement)
+
+    await _on_db_thread(_work)
     logger.info("Applied %d schema statements", len(SCHEMA_STATEMENTS))
 
 
-async def run_write(query: str, **params):
-    driver = await get_driver()
-    async with driver.session() as session:
-        result = await session.run(query, **params)
-        return [record.data() async for record in result]
+def _rows(cursor) -> list[dict]:
+    return [to_jsonable(dict(record)) for record in cursor.fetchall()]
+
+
+async def run_write(query: str, **params) -> list[dict]:
+    def _work():
+        return _rows(_connection().execute(query, params or None))
+
+    return await _on_db_thread(_work)
 
 
 async def run_read(query: str, **params) -> list[dict]:
-    """Run a query in a read transaction.
+    """Run one of this application's own queries.
 
-    Read transactions are enforced by the server, so this is what keeps the
-    Cypher console from being able to delete the cache — no regex blocklist
-    needed.
+    Reads and writes go through the same connection — embedded Relate has no
+    separate read path — so this differs from `run_write` only in intent. For
+    queries typed by a user, use `run_console`, which does enforce read-only.
     """
-    driver = await get_driver()
+    def _work():
+        return _rows(_connection().execute(query, params or None))
 
-    async def _work(tx):
-        result = await tx.run(query, **params)
-        return [record async for record in result]
+    return await _on_db_thread(_work)
 
-    async with driver.session(default_access_mode=neo4j.READ_ACCESS) as session:
-        records = await session.execute_read(_work)
-    return [to_jsonable(dict(record)) for record in records]
+
+async def run_write_tx(work, *args):
+    """Run `work(tx, *args)` as one atomic transaction and commit it.
+
+    `work` is synchronous and runs on the database thread; `tx.run(query,
+    **params)` is its only entry point. Ingestion needs this because a company
+    and its addresses, cities, forms and establishments are written by several
+    statements that must land together or not at all.
+    """
+    def _work():
+        conn = _connection()
+        conn.autocommit = False
+        try:
+            result = work(_Tx(conn), *args)
+            conn.commit()
+            return result
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.autocommit = True
+
+    return await _on_db_thread(_work)
+
+
+class _Tx:
+    """The handle passed to `run_write_tx` work functions."""
+
+    __slots__ = ("_conn",)
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def run(self, query: str, **params):
+        return self._conn.execute(query, params or None)
+
+
+async def run_console(query: str, **params) -> list[dict]:
+    """Run a user-supplied query and guarantee it cannot change the graph.
+
+    Read-only is enforced by the engine, not by pattern-matching the query
+    text: the statement runs inside an explicit transaction that is always
+    rolled back, so a write clause is discarded whatever it was. This was
+    verified against `DETACH DELETE`, a bulk `SET`, and `DROP CONSTRAINT` /
+    `DROP INDEX` / `CREATE INDEX` / `CREATE CONSTRAINT` — all contained.
+
+    Relate reports what a statement touched, so a write is also *detected* and
+    raises rather than silently returning rows it has just thrown away. Note
+    that the write does execute before being rolled back, which is the one
+    thing a server-side read transaction would have done better: a hostile
+    statement costs the work of running it, then changes nothing.
+    """
+    def _work():
+        conn = _connection()
+        conn.autocommit = False
+        try:
+            cursor = conn.execute(query, params or None)
+            rows = _rows(cursor)
+            stats = cursor.stats or {}
+        finally:
+            conn.rollback()
+            conn.autocommit = True
+
+        changed = {k: v for k in _WRITE_COUNTERS if (v := stats.get(k))}
+        if changed:
+            summary = ", ".join(f"{k.replace('_', ' ')}: {v}" for k, v in changed.items())
+            raise WriteRefused(
+                "This console is read-only. The query changed the graph "
+                f"({summary}) and was rolled back — nothing was saved."
+            )
+        return rows
+
+    return await _on_db_thread(_work)
 
 
 def collect_graph(rows) -> dict:
@@ -154,10 +299,16 @@ def collect_graph(rows) -> dict:
 
 
 def to_jsonable(value):
-    """Convert Neo4j types into something FastAPI can serialise.
+    """Convert Relate types into something FastAPI can serialise.
 
     Nodes and relationships keep their identity and labels so the frontend can
-    render them on a graph canvas without a second lookup.
+    render them on a graph canvas without a second lookup. `element_id` is the
+    same string `elementId()` returns in Cypher, which is what lets
+    /api/graph/expand send one back and have it resolve.
+
+    Relate hands back native `datetime.datetime` / `datetime.date` for
+    temporals, so unlike a Bolt driver there is no database-specific date type
+    to unwrap — the stdlib branch below covers them.
     """
     if isinstance(value, Node):
         return {
@@ -171,8 +322,8 @@ def to_jsonable(value):
             "_type": "relationship",
             "_id": value.element_id,
             "_rel_type": value.type,
-            "_start": value.start_node.element_id if value.start_node else None,
-            "_end": value.end_node.element_id if value.end_node else None,
+            "_start": value.start_node_element_id,
+            "_end": value.end_node_element_id,
             **{k: to_jsonable(v) for k, v in value.items()},
         }
     if isinstance(value, Path):
@@ -181,8 +332,6 @@ def to_jsonable(value):
             "nodes": [to_jsonable(n) for n in value.nodes],
             "relationships": [to_jsonable(r) for r in value.relationships],
         }
-    if isinstance(value, (DateTime, Date)):
-        return value.iso_format()
     if isinstance(value, (datetime, date)):
         return value.isoformat()
     if isinstance(value, dict):

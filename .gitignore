@@ -10,6 +10,6 @@ __pycache__/
 .venv/
 venv/
 
-# Local Neo4j import/export scratch
+# Local import/export scratch
 data/
 
