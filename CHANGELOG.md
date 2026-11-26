@@ -3,6 +3,14 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.11.2] — 2026-11-26
+
+### Fixed
+- The About page's record card showed the source as `github.com/rvanbruggen`,
+  which is a user profile rather than this repository. The link always pointed
+  at the right place; only the text people could read was wrong. It now says
+  `github.com/rvanbruggen/openabox`.
+
 ## [0.11.1] — 2026-11-26
 
 ### Changed
