@@ -3,6 +3,47 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.11.1] — 2026-11-26
+
+### Changed
+- **The About page is laid out properly.** It was a single narrow column
+  centred in a full-width panel, which at desktop widths left it stranded in
+  the middle of an empty field with nothing anchoring it. It is now a masthead
+  with the installation's own record stamped beside it, then two columns: a
+  sticky section index standing where the results sidebar normally stands, and
+  prose at a readable measure. The page has a maximum width of its own, so it
+  stops growing before the text does.
+- The pair of registers now gets drawn rather than described: the CBE register
+  and the National Bank filings on either side of the enterprise number they
+  meet on, which is the fact the whole application rests on.
+- Copy rewritten throughout — shorter sentences, and section titles that say
+  what the reader gets ("Running it yourself", "Your copy of the graph")
+  instead of naming the subject.
+- The section index highlights whatever you are reading, via an
+  IntersectionObserver rather than a scroll handler, so it costs nothing while
+  the page is not open.
+- Backup and restore are now two panels divided by a hairline rather than two
+  rounded cards, with the destructive one marked by a rule above it. The button
+  is only a file picker; nothing is lost until the confirmation is answered,
+  so colouring it red would have overstated it.
+- Dropped the uppercase section headings on this page. Everything else keeps
+  the existing palette and type, unchanged.
+
+### Added
+- A **Third-party licences** section in the README, listing the five direct
+  dependencies and their licences — Relate is Apache 2.0, the rest are MIT or
+  BSD, all permissive and compatible with this project's MIT licence. It also
+  records where Apache 2.0's obligations actually land: on distributing a built
+  image, not on publishing this source. The About page says the same in a
+  sentence.
+
+### Fixed
+- The masthead headline broke onto five lines. Its measure was set in `ch` on
+  the containing block, which resolves against that block's 14px base rather
+  than the 39px headline inside it. Both measures are now set explicitly.
+- Below 900px the index rail is dropped and the register diagram stacks, rather
+  than being squeezed into three columns.
+
 ## [0.11.0] — 2026-11-26
 
 ### Added

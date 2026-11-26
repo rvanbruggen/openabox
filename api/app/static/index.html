@@ -150,124 +150,182 @@
     </section>
 
     <section id="about-wrap" hidden>
-      <article class="about">
-        <h2>What OpenABox is</h2>
-        <p>
-          A lookup and graph exploration tool for the Belgian company register.
-          Search for a company, see who owns it, who sits on its board, where it
-          is registered, and which other companies share that address — then
-          follow any of those links to the next company and keep going.
-        </p>
-        <p>
-          It is <strong>self-hosted</strong>. It runs on your machine or your
-          network, and the graph it builds never leaves the host you put it on.
-          Nothing is sent anywhere except the register lookups themselves.
-        </p>
+      <div class="about-shell">
 
-        <h2>Where the data comes from</h2>
-        <p>Two public sources, which know different things:</p>
-        <dl class="about-sources">
-          <dt>CBE / KBO register <span class="src-note">via cbeapi.be</span></dt>
-          <dd>
-            That a company exists, its name and legal form, its registered
-            address, its establishments, its NACE activity codes and its status.
-            It holds nothing about ownership or people.
-          </dd>
-          <dt>National Bank — Central Balance Sheet Office</dt>
-          <dd>
-            Annual accounts, filed as structured XBRL: shareholders, directors,
-            participations, the auditor, and the balance sheet and P&amp;L
-            figures. This is the only source for people.
-          </dd>
-        </dl>
-        <p>
-          Neither knows what the other holds. They meet in the graph, on the CBE
-          number that both use.
-        </p>
-
-        <h2>How it works</h2>
-        <p>
-          Every lookup is <strong>cache-first</strong>. A remote source is asked
-          once; after that the answer comes from your own graph, which is why
-          exploring is instant and does not burn through an API quota. Tick
-          <em>live</em> next to the search box to force a re-query when you think
-          a record has changed.
-        </p>
-        <p>
-          The graph is <a href="https://relatedb.ai" target="_blank" rel="noopener">Relate</a>,
-          embedded directly in the application — there is no database server to
-          run and no second container. Everything you see here is one process
-          and one directory on disk.
-        </p>
-
-        <h2>Getting it running</h2>
-        <p>You need two things:</p>
-        <ol class="about-steps">
-          <li>
-            <strong>Docker</strong>, with Compose v2.24 or newer, and about
-            300&nbsp;MB of free memory.
-          </li>
-          <li>
-            <strong>A CBE API key</strong>, free from
-            <a href="https://cbeapi.be" target="_blank" rel="noopener">cbeapi.be</a>.
-            Put it in <code>.env</code> as <code>CBE_API_KEY</code>. Without it
-            the app still runs and still answers from whatever the graph already
-            holds, but no new company can be looked up.
-          </li>
-        </ol>
-        <p>
-          Then <code>docker compose up -d --build</code>. The National Bank data
-          needs no credentials at all, though you can set
-          <code>CBSO_SUBSCRIPTION_KEY</code> to use the NBB's official web
-          services instead of the public portal.
-        </p>
-        <p class="about-warn">
-          <strong>There is no login in front of this application.</strong>
-          Anyone who can reach it can read the graph, and filings contain private
-          individuals' home addresses. Set <code>OPENABOX_BIND=127.0.0.1</code>
-          in <code>.env</code> to keep it to the machine it runs on.
-        </p>
-
-        <h2>Backup and restore</h2>
-        <p>
-          The whole graph is one directory on disk, so a backup is a single
-          archive of it — nodes, relationships, constraints and indexes
-          together. Unpack it anywhere and the Relate CLI opens it directly; it
-          does not need OpenABox.
-        </p>
-        <div class="about-data">
-          <div class="data-action">
-            <button type="button" id="backup-download">Download backup</button>
-            <p class="hint">
-              A <code>.tar.gz</code> of the graph as it stands. Safe to run while
-              you are using the app.
+        <header class="about-masthead">
+          <div class="masthead-lead">
+            <p class="kicker">Open a box</p>
+            <h2>Every Belgian company has a number.</h2>
+            <p class="standfirst">
+              Two public registers know different things about that number.
+              OpenABox keeps both in one graph on your own machine, and lets you
+              walk from a company to its owners, its directors, its address, and
+              on to whoever else is registered there.
             </p>
           </div>
-          <div class="data-action">
-            <button type="button" id="restore-pick" class="secondary">Restore from backup…</button>
-            <input type="file" id="restore-file" accept=".gz,.tgz,application/gzip" hidden>
-            <p class="hint">
-              <strong>Replaces everything currently in the graph.</strong> The
-              archive is checked and opened before anything is replaced, and the
-              store it supersedes is kept on disk as <code>graph.replaced</code>.
-            </p>
-          </div>
+          <aside class="record-card" aria-label="This installation">
+            <dl>
+              <dt>Version</dt>
+              <dd><span id="about-version" class="mono">…</span></dd>
+              <dt>Licence</dt>
+              <dd><a href="https://github.com/rvanbruggen/openabox/blob/main/LICENSE"
+                     target="_blank" rel="noopener">MIT</a></dd>
+              <dt>Source</dt>
+              <dd><a href="https://github.com/rvanbruggen/openabox"
+                     target="_blank" rel="noopener">github.com/rvanbruggen</a></dd>
+            </dl>
+          </aside>
+        </header>
+
+        <div class="about-body">
+          <nav class="about-index" aria-label="On this page">
+            <ol>
+              <li><a href="#about-sources">Where the data comes from</a></li>
+              <li><a href="#about-how">How it works</a></li>
+              <li><a href="#about-run">Running it yourself</a></li>
+              <li><a href="#about-data">Your copy of the graph</a></li>
+              <li><a href="#about-terms">Accuracy and licence</a></li>
+            </ol>
+          </nav>
+
+          <article class="about-prose">
+            <section id="about-sources">
+              <h3>Where the data comes from</h3>
+              <p>
+                Neither register holds the whole picture. One says a company
+                exists; the other says who owns it. They meet on the enterprise
+                number, which both of them use.
+              </p>
+
+              <div class="meeting" role="img"
+                   aria-label="The CBE register and the National Bank filings meet on the enterprise number">
+                <div class="meeting-side">
+                  <h4>CBE / KBO register</h4>
+                  <ul>
+                    <li>Name and legal form</li>
+                    <li>Registered address</li>
+                    <li>Establishments</li>
+                    <li>Activity codes and status</li>
+                  </ul>
+                  <p class="meeting-note">Nothing about people or ownership.</p>
+                </div>
+                <div class="meeting-pivot">
+                  <span class="mono">0400.378.485</span>
+                </div>
+                <div class="meeting-side">
+                  <h4>National Bank filings</h4>
+                  <ul>
+                    <li>Shareholders and directors</li>
+                    <li>Participations and auditor</li>
+                    <li>Balance sheet and P&amp;L</li>
+                    <li>As filed, year by year</li>
+                  </ul>
+                  <p class="meeting-note">The only source for people.</p>
+                </div>
+              </div>
+            </section>
+
+            <section id="about-how">
+              <h3>How it works</h3>
+              <p>
+                Every lookup is answered from your own graph first. A register is
+                asked once; after that the answer is already here, which is why
+                following a chain of ownership is instant and costs no API quota.
+                Tick <em>live</em> beside the search box when you think a record
+                has changed and want it fetched again.
+              </p>
+              <p>
+                The graph itself is
+                <a href="https://relatedb.ai" target="_blank" rel="noopener">Relate</a>,
+                running inside the application rather than beside it. There is no
+                database server, no second container and no password: one process,
+                one directory on disk.
+              </p>
+            </section>
+
+            <section id="about-run">
+              <h3>Running it yourself</h3>
+              <p>You need two things, and then one command.</p>
+              <dl class="needs">
+                <dt>Docker</dt>
+                <dd>
+                  With Compose v2.24 or newer, and roughly 300&nbsp;MB of memory
+                  free. Nothing else is installed on the host.
+                </dd>
+                <dt>A CBE API key</dt>
+                <dd>
+                  Free from <a href="https://cbeapi.be" target="_blank" rel="noopener">cbeapi.be</a>.
+                  Put it in <code>.env</code> as <code>CBE_API_KEY</code>. Without
+                  one the app still runs and still answers from what the graph
+                  already holds, but it cannot look up anything new.
+                </dd>
+              </dl>
+              <pre class="cmd"><code>docker compose up -d --build</code></pre>
+              <p>
+                The National Bank needs no credentials at all. Setting
+                <code>CBSO_SUBSCRIPTION_KEY</code> switches those lookups to the
+                NBB's official web services instead of the public portal.
+              </p>
+              <div class="caution">
+                <h4>Anyone who can reach this app can read everything in it</h4>
+                <p>
+                  There is no login, and filings carry private individuals' home
+                  addresses. Set <code>OPENABOX_BIND=127.0.0.1</code> in
+                  <code>.env</code> to keep it to the machine it runs on.
+                </p>
+              </div>
+            </section>
+
+            <section id="about-data">
+              <h3>Your copy of the graph</h3>
+              <p>
+                The whole graph is one directory on disk, so a backup is a single
+                archive of it: nodes, relationships, constraints and indexes
+                together. Unpack it anywhere and Relate opens it directly —
+                OpenABox is not needed to read your own data.
+              </p>
+              <div class="about-data-actions">
+                <div class="data-action">
+                  <h4>Download a backup</h4>
+                  <p>
+                    A <code>.tar.gz</code> of the graph as it stands. Safe to run
+                    while you are using the app.
+                  </p>
+                  <button type="button" id="backup-download">Download backup</button>
+                </div>
+                <div class="data-action data-action--grave">
+                  <h4>Restore from a backup</h4>
+                  <p>
+                    Replaces everything currently in the graph. The archive is
+                    opened and checked before anything is replaced, and the store
+                    it supersedes is kept as <code>graph.replaced</code>.
+                  </p>
+                  <button type="button" id="restore-pick" class="secondary">Choose a backup file</button>
+                  <input type="file" id="restore-file" accept=".gz,.tgz,application/gzip" hidden>
+                </div>
+              </div>
+              <p id="data-status" class="data-status" hidden></p>
+            </section>
+
+            <section id="about-terms">
+              <h3>Accuracy and licence</h3>
+              <p>
+                Register data comes from third parties and is not guaranteed to be
+                accurate, complete or current. Every financial figure in the app
+                links back to the filing it was read from; if a number matters,
+                open the filing and check it.
+              </p>
+              <p>
+                OpenABox is MIT licensed and provided as is, without warranty or
+                guarantee of any kind. It is built on Relate, which is Apache
+                2.0, and on FastAPI, Pydantic, Uvicorn and httpx, which are MIT
+                or BSD — all permissive, none of them placing any condition on
+                your use of this.
+              </p>
+            </section>
+          </article>
         </div>
-        <p id="data-status" class="data-status" hidden></p>
-
-        <h2>Licence and data</h2>
-        <p>
-          OpenABox is MIT licensed and provided as is, without warranty or
-          guarantee of any kind. The register data comes from third parties and
-          is not guaranteed to be accurate, complete or current — if a figure
-          matters, check it against the original filing, which every financial
-          figure in the app links to.
-        </p>
-        <p class="about-version">
-          You are running version <span id="about-version">…</span> ·
-          <a href="https://github.com/rvanbruggen/openabox" target="_blank" rel="noopener">source on GitHub</a>
-        </p>
-      </article>
+      </div>
     </section>
 
     <aside id="financials" hidden>

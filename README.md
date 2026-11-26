@@ -13,7 +13,7 @@ See [Installation](#installation) to get it running.
 
 ## Version
 
-**0.11.0** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
+**0.11.1** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
 
 The version is defined once, in [`api/app/version.py`](api/app/version.py), and
 everything else reads it from there:
@@ -23,13 +23,13 @@ everything else reads it from there:
 | `GET /health` | `version` field |
 | `GET /docs` (OpenAPI) | FastAPI `version` |
 | Web UI header | fetched from `/health`, never hardcoded |
-| Git | annotated tag `v0.11.0` |
+| Git | annotated tag `v0.11.1` |
 
 The licence follows the same route — `__license__` in the same file, reported
 by `/health`, rendered in `/docs` and in the UI footer.
 
 Nothing duplicates the string, so the UI cannot drift from the backend that is
-actually running — if the header says `v0.11.0`, that is the code answering.
+actually running — if the header says `v0.11.1`, that is the code answering.
 
 ## Status
 
@@ -778,6 +778,35 @@ Neither register guarantees that what it returns is accurate, complete or
 current, and neither does this tool: a company's own filing is the only thing
 it repeats. Filings also contain private individuals' home addresses, which is
 a further reason to keep an instance unexposed — see [Identity](#identity).
+
+### Third-party licences
+
+This repository contains no third-party code. The five direct dependencies in
+[`api/requirements.txt`](api/requirements.txt) are fetched by pip when the
+image is built, and all are permissive and compatible with MIT:
+
+| Dependency | Licence |
+|---|---|
+| [Relate](https://relatedb.ai) (`relate-db`) — the embedded graph store | Apache&nbsp;2.0 |
+| FastAPI | MIT |
+| Pydantic | MIT |
+| Uvicorn | BSD&nbsp;3-Clause |
+| httpx | BSD&nbsp;3-Clause |
+
+Apache 2.0 is permissive rather than copyleft, so it places no condition on
+this project's own code: publishing this repository under MIT is unaffected by
+it. The obligation it does carry applies to **distributing a built artifact**.
+A Docker image built from this repo contains the Relate wheel, so passing that
+image to someone else means passing on a copy of the Apache licence with it
+(§4(a)); the wheel is used unmodified, so §4(b) does not apply, and it ships no
+`NOTICE` file, so §4(d) has nothing to propagate. The image also contains a
+Debian userland from `python:3.12-slim`, under its own assorted licences.
+
+None of this applies to the normal way of running OpenABox, where you clone the
+repository and build the image yourself — then nothing is being distributed at
+all.
+
+*This is a description of what the licence texts say, not legal advice.*
 
 The licence is stated in three places, all reading the same constant in
 [`api/app/version.py`](api/app/version.py): `GET /health`, the OpenAPI page at

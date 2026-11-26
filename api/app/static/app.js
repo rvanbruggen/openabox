@@ -1276,6 +1276,33 @@ document.getElementById('view-graph').addEventListener('click', () => showView('
 document.getElementById('view-table').addEventListener('click', () => showView('table'));
 document.getElementById('view-about').addEventListener('click', () => showView('about'));
 
+/* ---------- about: index highlighting ---------- *
+ * Which section you are reading is state, so the index shows it. An observer
+ * rather than a scroll handler, so it costs nothing while you are not on the
+ * page. */
+
+(function trackAboutSections() {
+  const links = [...document.querySelectorAll('.about-index a')];
+  if (!links.length || !('IntersectionObserver' in window)) return;
+  const byId = new Map(links.map((a) => [a.getAttribute('href').slice(1), a]));
+  const seen = new Set();
+
+  const observer = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (entry.isIntersecting) seen.add(entry.target.id);
+      else seen.delete(entry.target.id);
+    }
+    // The topmost visible section wins, so scrolling up and down agree.
+    const current = [...byId.keys()].find((id) => seen.has(id));
+    for (const [id, link] of byId) link.classList.toggle('current', id === current);
+  }, { rootMargin: '-10% 0px -70% 0px' });
+
+  for (const id of byId.keys()) {
+    const section = document.getElementById(id);
+    if (section) observer.observe(section);
+  }
+})();
+
 /* ---------- backup and restore ---------- */
 
 const dataStatus = document.getElementById('data-status');
