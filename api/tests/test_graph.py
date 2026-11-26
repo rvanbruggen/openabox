@@ -23,6 +23,7 @@ ever disagreed, expanding a node would silently find nothing.
 """
 
 import asyncio
+import json
 import shutil
 import sys
 import tempfile
@@ -283,6 +284,102 @@ def test_concurrent_requests_share_the_one_connection():
         assert all(r[0]["d"] == "Colruyt Group" for r in results), results
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+
+# Every exotic type Relate can hand back. The bug this pins: `to_jsonable`
+# enumerated the types it knew and returned anything else untouched, so a
+# value it had never seen travelled intact to FastAPI's encoder and took the
+# whole request down with a 500. A datetime with a named IANA zone comes back
+# as relate.Temporal rather than a stdlib datetime, which is how a company
+# search started failing in production on 0.10.0.
+EXOTIC = {
+    "named_zone_dt": "datetime({year:2020,month:1,day:1,timezone:'Europe/Brussels'})",
+    "plain_dt": "datetime('2020-01-01T00:00:00Z')",
+    "a_date": "date('2020-01-01')",
+    "a_time": "time()",
+    "local_time": "localtime()",
+    "local_dt": "localdatetime()",
+    "a_duration": "duration({months: 2, days: 1})",
+    "a_point": "point({x: 4.35, y: 50.85})",
+}
+
+
+def test_every_relate_type_is_json_serialisable():
+    """The invariant that was missing: whatever a query returns, the response
+    must encode. Not "the types we thought of" — whatever it returns."""
+    tmp = _fresh_store()
+    try:
+        _run(graph.init_schema())
+        props = ", ".join(f"{k}: {expr}" for k, expr in EXOTIC.items())
+        _run(graph.run_write(f"CREATE (n:Exotic {{{props}}})"))
+
+        # as bare values, and as properties of a returned node
+        rows = _run(graph.run_read(
+            "MATCH (n:Exotic) RETURN n, " +
+            ", ".join(f"n.{k} AS {k}" for k in EXOTIC)))
+        json.dumps(rows)  # the assertion: this must not raise
+
+        row = rows[0]
+        assert row["named_zone_dt"] == "2020-01-01T00:00+01:00[Europe/Brussels]", row["named_zone_dt"]
+        assert row["a_date"] == "2020-01-01", row["a_date"]
+        assert row["a_duration"] == "P2M1D", row["a_duration"]
+        assert row["a_point"]["x"] == 4.35, row["a_point"]
+        assert "srid" in row["a_point"], row["a_point"]
+        for key in EXOTIC:
+            assert row["n"][key] == row[key], f"{key} differs inside the node"
+            assert isinstance(row[key], (str, int, float, bool, dict)), (
+                f"{key} came back as {type(row[key]).__name__}, which will not encode")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_graph_projection_of_exotic_types_is_serialisable():
+    """The same values reaching the canvas through collect_graph."""
+    tmp = _fresh_store()
+    try:
+        _run(graph.init_schema())
+        _run(graph.run_write(
+            "CREATE (a:Company {cbe_number:'0400378485', _fetched_at: "
+            "datetime({year:2020,month:1,day:1,timezone:'Europe/Brussels'})})"
+            "-[r:REGISTERED_AT {since: duration({days: 3})}]->"
+            "(b:Address {key:'k'})"))
+        rows = _run(graph.run_read("MATCH (a)-[r]->(b) RETURN a, r, b"))
+        json.dumps(graph.collect_graph(rows))
+        json.dumps(rows)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_console_results_are_serialisable_too():
+    """/api/cypher runs user queries, so it meets exotic types first."""
+    tmp = _fresh_store()
+    try:
+        _run(graph.init_schema())
+        rows = _run(graph.run_console(
+            "RETURN datetime({year:2020,month:1,day:1,timezone:'Europe/Brussels'}) AS dt, "
+            "duration({days: 1}) AS dur, point({x:1.0, y:2.0}) AS p"))
+        json.dumps(rows)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_unknown_type_degrades_to_a_string():
+    """A type nobody has taught this function must not reach the encoder."""
+    class Surprise:
+        def __str__(self):
+            return "surprising"
+
+    assert graph.to_jsonable(Surprise()) == "surprising"
+    assert json.dumps(graph.to_jsonable({"k": [Surprise()]})) == '{"k": ["surprising"]}'
+
+
+def test_plain_values_pass_through_unchanged():
+    assert graph.to_jsonable("x") == "x"
+    assert graph.to_jsonable(0) == 0
+    assert graph.to_jsonable(False) is False
+    assert graph.to_jsonable(None) is None
+    assert graph.to_jsonable(1.5) == 1.5
 
 
 if __name__ == "__main__":

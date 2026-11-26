@@ -3,6 +3,43 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.10.1] — 2026-11-26
+
+### Fixed
+- **Company search returned HTTP 500 on 0.10.0.** `GET /api/search` — and any
+  other endpoint returning a node whose properties include a timestamp written
+  in a named time zone — failed with
+  `TypeError: Object of type Temporal is not JSON serializable`.
+
+  Relate maps most temporals onto stdlib types, but a datetime carrying a named
+  IANA zone (`Europe/Brussels` rather than a bare `+01:00` offset) comes back as
+  its own `relate.Temporal`. Which form `datetime()` produces depends on how the
+  host resolves its zone, so the same code serialises cleanly on macOS and fails
+  in a Linux container — which is why this survived the 0.10.0 test pass and the
+  live NBB ingest, and appeared only on deployment.
+
+  `to_jsonable` now maps `Temporal` (to its lossless ISO-8601 `text`, zone
+  included), `Duration` (ISO-8601, e.g. `P2M1D`) and `Point` (a `{srid, x, y}`
+  object), and `datetime.time` alongside `date` and `datetime`.
+
+  The underlying flaw was larger than the missing type. `to_jsonable` ended in a
+  bare `return value`, so **any** type it had not been taught passed straight
+  through to FastAPI's encoder and took the whole request down. It now admits
+  only `str`, `int`, `float`, `bool` and `None` unchanged, and coerces anything
+  else to a string with a logged warning. A gap in serialisation degrades one
+  field instead of returning a 500 for the request.
+
+  No data migration is needed: existing stores are read correctly by the fixed
+  code, and cache TTL comparisons were never affected, since those are evaluated
+  in Cypher rather than in Python.
+
+### Added
+- Five regression tests in `api/tests/test_graph.py`, including one that asserts
+  every temporal, duration and point Relate can return is JSON-serialisable both
+  as a bare value and as a node property — the invariant 0.10.0 lacked. The
+  previous tests checked the types the test data happened to contain, which is
+  precisely why they passed while production did not.
+
 ## [0.10.0] — 2026-11-26
 
 ### Changed

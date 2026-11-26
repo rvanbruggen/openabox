@@ -28,10 +28,10 @@ no `--workers` above 1. The second one to start would get `storage locked`.
 import asyncio
 import concurrent.futures
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, time
 
 import relate
-from relate import Node, Path, Relationship
+from relate import Duration, Node, Path, Point, Relationship, Temporal
 
 from . import config
 
@@ -306,9 +306,11 @@ def to_jsonable(value):
     same string `elementId()` returns in Cypher, which is what lets
     /api/graph/expand send one back and have it resolve.
 
-    Relate hands back native `datetime.datetime` / `datetime.date` for
-    temporals, so unlike a Bolt driver there is no database-specific date type
-    to unwrap — the stdlib branch below covers them.
+    Relate hands back stdlib `datetime` / `date` / `time` for most temporals,
+    but not for all of them, and it has its own Duration and Point besides. The
+    final branch is the important one: an unmapped type is stringified rather
+    than passed through, because passing it through turns a serialisation gap
+    into a 500 for the entire request.
     """
     if isinstance(value, Node):
         return {
@@ -332,10 +334,34 @@ def to_jsonable(value):
             "nodes": [to_jsonable(n) for n in value.nodes],
             "relationships": [to_jsonable(r) for r in value.relationships],
         }
-    if isinstance(value, (datetime, date)):
+    if isinstance(value, (datetime, date, time)):
         return value.isoformat()
+    # Relate maps most temporals onto stdlib types, but not all of them: a
+    # datetime carrying a named IANA zone comes back as its own Temporal,
+    # which is not JSON-serialisable. `.text` is the lossless ISO-8601 form,
+    # zone included.
+    if isinstance(value, Temporal):
+        return value.text
+    if isinstance(value, Duration):
+        return str(value)  # ISO-8601, e.g. "P2M1D"
+    if isinstance(value, Point):
+        point = {"srid": value.srid, "x": value.x, "y": value.y}
+        if value.z is not None:
+            point["z"] = value.z
+        return point
     if isinstance(value, dict):
         return {k: to_jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [to_jsonable(v) for v in value]
-    return value
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    # Anything else is a database type this function has not been taught. It
+    # used to be returned untouched, which meant an unknown type travelled all
+    # the way to FastAPI's encoder and produced a 500 for the whole request —
+    # a serialisation gap presenting as an outage. Degrading to a string keeps
+    # the response intact and legible, and is a far better failure than
+    # dropping the endpoint.
+    logger.warning(
+        "to_jsonable: no mapping for %s; coercing to string", type(value).__name__
+    )
+    return str(value)
