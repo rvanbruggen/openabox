@@ -23,9 +23,13 @@ ever disagreed, expanding a node would silently find nothing.
 """
 
 import asyncio
+import io
 import json
+import os
+import pathlib
 import shutil
 import sys
+import tarfile
 import tempfile
 from pathlib import Path
 
@@ -380,6 +384,151 @@ def test_plain_values_pass_through_unchanged():
     assert graph.to_jsonable(False) is False
     assert graph.to_jsonable(None) is None
     assert graph.to_jsonable(1.5) == 1.5
+
+
+
+# --------------------------------------------------------------------------
+# Backup and restore
+#
+# Restore swaps a directory out from under a live connection, so the tests
+# that matter are the ones where it goes wrong: a bad archive must leave the
+# running graph exactly as it was, and must not be able to write outside its
+# staging directory.
+# --------------------------------------------------------------------------
+
+
+def _seed_named(tag, n):
+    _run(graph.init_schema())
+    _run(graph.run_write(
+        "UNWIND range(1, $n) AS i "
+        "MERGE (c:Company {cbe_number: toString(i)}) "
+        "SET c.denomination = $tag + ' ' + toString(i), c._fetched_at = datetime() "
+        "MERGE (a:Address {key: 'street|' + toString(i % 3)}) "
+        "MERGE (c)-[:REGISTERED_AT]->(a)", n=n, tag=tag))
+
+
+def test_backup_round_trip_preserves_everything():
+    tmp = _fresh_store()
+    try:
+        _seed_named("Original", 40)
+        before = _run(graph.run_read(
+            "MATCH (n) WITH count(n) AS nodes MATCH ()-[r]->() RETURN nodes, count(r) AS rels"))[0]
+
+        archive = os.path.join(tmp, "backup.tar.gz")
+        stats = _run(graph.backup_to_file(archive))
+        assert stats["nodes"] == before["nodes"], stats
+        assert os.path.getsize(archive) > 0
+
+        with tarfile.open(archive) as tar:
+            names = tar.getnames()
+            assert graph.BACKUP_MANIFEST in names, names[:5]
+            assert any(n.startswith(graph.BACKUP_ROOT) for n in names)
+            meta = json.loads(tar.extractfile(graph.BACKUP_MANIFEST).read())
+        assert meta["application"] == "OpenABox"
+        assert meta["nodes"] == before["nodes"]
+
+        # wipe the live graph, then restore it
+        _run(graph.run_write("MATCH (n) DETACH DELETE n"))
+        assert _run(graph.run_read("MATCH (n) RETURN count(n) AS n"))[0]["n"] == 0
+
+        result = _run(graph.restore_from_file(archive))
+        assert result["nodes"] == before["nodes"], result
+        assert result["relationships"] == before["rels"], result
+
+        # and the restored store is a working one, not just the right size
+        cons = {r["name"] for r in _run(graph.run_read(
+            "SHOW CONSTRAINTS YIELD name RETURN name"))}
+        assert "company_cbe" in cons, cons
+        hits = _run(graph.run_read(
+            "CALL db.index.fulltext.queryNodes('company_names', 'Original') "
+            "YIELD node RETURN count(node) AS n"))
+        assert hits[0]["n"] == 40, hits
+        _run(graph.run_write("MERGE (c:Company {cbe_number: 'post-restore'}) RETURN 1"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_restore_replaces_the_graph_with_a_different_one():
+    tmp = _fresh_store()
+    try:
+        _seed_named("Incoming", 7)
+        archive = os.path.join(tmp, "incoming.tar.gz")
+        _run(graph.backup_to_file(archive))
+
+        tmp2 = _fresh_store()
+        try:
+            _seed_named("Resident", 25)
+            assert _run(graph.run_read("MATCH (c:Company) RETURN count(c) AS n"))[0]["n"] == 25
+            _run(graph.restore_from_file(archive))
+            assert _run(graph.run_read("MATCH (c:Company) RETURN count(c) AS n"))[0]["n"] == 7
+            names = _run(graph.run_read(
+                "MATCH (c:Company) RETURN c.denomination AS d ORDER BY d LIMIT 1"))
+            assert names[0]["d"].startswith("Incoming"), names
+        finally:
+            shutil.rmtree(tmp2, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _bad_archive(path, build):
+    with tarfile.open(path, "w:gz") as tar:
+        build(tar)
+    return path
+
+
+def test_bad_archives_are_refused_and_the_graph_survives():
+    tmp = _fresh_store()
+    try:
+        _seed_named("Precious", 12)
+
+        def add(tar, name, body=b"x"):
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+
+        cases = {
+            "not a gzip": os.path.join(tmp, "plain.tar.gz"),
+            "no store inside": _bad_archive(
+                os.path.join(tmp, "junk.tar.gz"),
+                lambda t: add(t, "graph/hello.txt", b"hello")),
+            "path traversal": _bad_archive(
+                os.path.join(tmp, "evil.tar.gz"),
+                lambda t: add(t, "../../escaped", b"bad")),
+        }
+        pathlib.Path(cases["not a gzip"]).write_bytes(b"this is not a gzip stream")
+
+        for label, path in cases.items():
+            try:
+                _run(graph.restore_from_file(path))
+                raise AssertionError(f"restore accepted: {label}")
+            except graph.RestoreError:
+                pass
+
+            rows = _run(graph.run_read("MATCH (c:Company) RETURN count(c) AS n"))
+            assert rows[0]["n"] == 12, f"graph damaged by: {label}"
+
+        assert not os.path.exists(os.path.join(tmp, "escaped")), "traversal escaped"
+        _run(graph.run_write("MERGE (c:Company {cbe_number: 'still-writable'}) RETURN 1"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_restore_accepts_a_hand_rolled_archive():
+    """`tar czf backup.tar.gz -C /data graph` should work as well as ours —
+    the docs tell people the archive is an ordinary store directory."""
+    tmp = _fresh_store()
+    try:
+        _seed_named("Handmade", 5)
+        store = os.path.join(tmp, "graph")
+        archive = os.path.join(tmp, "manual.tar.gz")
+        _run(graph.run_write("RETURN 1"))  # make sure the store exists on disk
+        _run(graph.backup_to_file(os.path.join(tmp, "warm.tar.gz")))  # flushes
+        with tarfile.open(archive, "w:gz") as tar:
+            tar.add(store, arcname="graph")   # no manifest member at all
+        result = _run(graph.restore_from_file(archive))
+        assert result["nodes"] > 0, result
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

@@ -1117,6 +1117,9 @@ function parseAddress(text) {
 
 document.getElementById('search-form').addEventListener('submit', async (evt) => {
   evt.preventDefault();
+  // Results land in the sidebar, which About hides. Searching from About is a
+  // reasonable thing to do, so it means "take me back to the graph".
+  if (!document.getElementById('about-wrap').hidden) showView('graph');
   const term = document.getElementById('search-input').value.trim();
   const live = document.getElementById('refresh').checked;
   const box = document.getElementById('results');
@@ -1253,9 +1256,15 @@ const browseState = {
 
 function showView(view) {
   const table = view === 'table';
-  document.getElementById('canvas-wrap').hidden = table;
+  const about = view === 'about';
+  document.getElementById('canvas-wrap').hidden = table || about;
   tableWrap.hidden = !table;
-  for (const [id, on] of [['view-graph', !table], ['view-table', table]]) {
+  document.getElementById('about-wrap').hidden = !about;
+  // About is prose, not a view onto the graph: the sidebar of results and the
+  // Cypher console have nothing to say about it, so they step aside.
+  document.getElementById('sidebar').hidden = about;
+  document.getElementById('console-wrap').hidden = about;
+  for (const [id, on] of [['view-graph', !table && !about], ['view-table', table], ['view-about', about]]) {
     const btn = document.getElementById(id);
     btn.classList.toggle('active', on);
     btn.setAttribute('aria-pressed', String(on));
@@ -1265,6 +1274,98 @@ function showView(view) {
 
 document.getElementById('view-graph').addEventListener('click', () => showView('graph'));
 document.getElementById('view-table').addEventListener('click', () => showView('table'));
+document.getElementById('view-about').addEventListener('click', () => showView('about'));
+
+/* ---------- backup and restore ---------- */
+
+const dataStatus = document.getElementById('data-status');
+
+function setDataStatus(message, kind) {
+  dataStatus.hidden = !message;
+  dataStatus.textContent = message || '';
+  dataStatus.className = `data-status${kind ? ' ' + kind : ''}`;
+}
+
+document.getElementById('backup-download').addEventListener('click', async (evt) => {
+  const btn = evt.currentTarget;
+  btn.disabled = true;
+  setDataStatus('Preparing the archive…', 'busy');
+  try {
+    // Fetched rather than linked, so a failure surfaces as a message here
+    // instead of navigating away to a JSON error page.
+    const res = await fetch('/api/backup');
+    if (!res.ok) throw new Error(((await res.json().catch(() => ({}))).detail) || res.statusText);
+    const blob = await res.blob();
+    const name = (res.headers.get('content-disposition') || '')
+      .match(/filename="([^"]+)"/)?.[1] || 'openabox-graph.tar.gz';
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
+    setDataStatus(`Downloaded ${name} (${(blob.size / 1024).toFixed(0)} KB).`);
+  } catch (err) {
+    setDataStatus(`Backup failed: ${err.message}`, 'error');
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+const restoreFile = document.getElementById('restore-file');
+document.getElementById('restore-pick').addEventListener('click', () => restoreFile.click());
+
+restoreFile.addEventListener('change', async () => {
+  const file = restoreFile.files[0];
+  if (!file) return;
+  restoreFile.value = '';          // so picking the same file twice still fires
+  const counts = await currentCounts();
+  const ok = confirm(
+    `Restore from ${file.name}?\n\n` +
+    `This replaces the whole graph${counts ? ` (currently ${counts})` : ''}. ` +
+    `The store being replaced is kept on disk as graph.replaced.`
+  );
+  if (!ok) return;
+
+  setDataStatus(`Restoring from ${file.name}…`, 'busy');
+  try {
+    const res = await fetch('/api/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/gzip' },
+      body: file,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || res.statusText);
+    setDataStatus(
+      `Restored ${data.nodes} nodes and ${data.relationships} relationships from ${file.name}.`
+    );
+    // Everything on screen now describes a graph that no longer exists.
+    resetAfterRestore();
+  } catch (err) {
+    setDataStatus(`Restore failed: ${err.message}. The graph was not changed.`, 'error');
+  }
+});
+
+async function currentCounts() {
+  try {
+    const health = await (await fetch('/health')).json();
+    const g = health.graph || {};
+    return `${g.companies ?? 0} companies`;
+  } catch {
+    return null;
+  }
+}
+
+function resetAfterRestore() {
+  clearGraph();
+  document.getElementById('results').innerHTML =
+    '<p class="empty">Graph restored. Search to start exploring it.</p>';
+  // The table registry and the open table both describe the old graph.
+  browseState.tables = [];
+  browseState.key = null;
+  browseState.rendered = null;
+  refreshQuota();
+}
 
 async function loadTableRegistry() {
   let data;
@@ -1541,6 +1642,7 @@ async function refreshQuota() {
     // Read the version from the server rather than hardcoding it here, so the
     // UI cannot drift from the running backend.
     document.getElementById('version').textContent = health.version ? `v${health.version}` : '';
+    document.getElementById('about-version').textContent = health.version || 'unknown';
     // Same rule for the licence: the footer states what the running code says.
     // The markup already carries the MIT terms, so a health call that fails
     // leaves a correct footer standing rather than blanking it.

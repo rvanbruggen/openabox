@@ -1,12 +1,16 @@
 import csv
 import io
 import logging
+import os
+import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, Response
+from starlette.background import BackgroundTask
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -741,6 +745,82 @@ async def run_cypher(request: CypherRequest):
         # console gets the reason back and the graph is untouched.
         raise HTTPException(status_code=400, detail=str(exc))
     return {"records": records, "graph": graph.collect_graph(records)}
+
+
+# An uploaded store is held entirely in memory once opened, so an archive
+# larger than this is a mistake rather than a request worth honouring.
+MAX_RESTORE_BYTES = 512 * 1024 * 1024
+
+
+@app.get("/api/backup")
+async def download_backup():
+    """Download the whole graph as a gzipped tar of the store directory.
+
+    The store is a directory rather than a single `.rl` bundle, so this is a
+    tar of it: unpack it anywhere and `relate` opens it directly, no OpenABox
+    needed. Everything is in there — nodes, relationships, constraints and the
+    fulltext indexes.
+    """
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    handle, path = tempfile.mkstemp(prefix="openabox-backup-", suffix=".tar.gz")
+    os.close(handle)
+    try:
+        await graph.backup_to_file(path)
+    except Exception as exc:
+        os.unlink(path)
+        logger.exception("Backup failed")
+        raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
+    return FileResponse(
+        path,
+        media_type="application/gzip",
+        filename=f"openabox-graph-{stamp}.tar.gz",
+        # The response streams from a temporary file, so it is deleted after
+        # the last byte goes out rather than before it.
+        background=BackgroundTask(lambda: os.path.exists(path) and os.unlink(path)),
+    )
+
+
+@app.post("/api/restore")
+async def upload_restore(request: Request):
+    """Replace the whole graph with a previously downloaded backup.
+
+    The body is the raw .tar.gz, not a multipart form — that keeps the upload
+    streaming straight to disk and saves a dependency.
+
+    **This discards the current graph.** What protects you is not a
+    confirmation dialog but the order of operations in `graph.restore_from_file`:
+    the archive is unpacked and opened read-only before the live store is
+    touched, and the store it replaces is kept alongside as `graph.replaced`.
+    """
+    handle, path = tempfile.mkstemp(prefix="openabox-restore-", suffix=".tar.gz")
+    size = 0
+    try:
+        with os.fdopen(handle, "wb") as out:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > MAX_RESTORE_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            "That archive is larger than "
+                            f"{MAX_RESTORE_BYTES // (1024 * 1024)} MB. The whole "
+                            "graph is held in memory, so it would not open."
+                        ),
+                    )
+                out.write(chunk)
+        if size == 0:
+            raise HTTPException(status_code=400, detail="No archive was uploaded.")
+        try:
+            result = await graph.restore_from_file(path)
+        except graph.RestoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            logger.exception("Restore failed")
+            raise HTTPException(status_code=500, detail=f"Restore failed: {exc}")
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+    return {"status": "restored", "uploaded_bytes": size, **result}
 
 
 @app.get("/api/graph/company/{cbe_number}")

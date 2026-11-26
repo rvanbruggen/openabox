@@ -27,13 +27,23 @@ no `--workers` above 1. The second one to start would get `storage locked`.
 
 import asyncio
 import concurrent.futures
+import io
+import json
 import logging
-from datetime import date, datetime, time
+import os
+import shutil
+import tarfile
+from datetime import date, datetime, time, timezone
+# `Path` below is Relate's graph path type, so the filesystem one needs another
+# name. Importing both as `Path` silently gives you whichever came last, which
+# is exactly the sort of thing that only shows up at runtime.
+from pathlib import Path as FsPath
 
 import relate
 from relate import Duration, Node, Path, Point, Relationship, Temporal
 
 from . import config
+from .version import __version__
 
 logger = logging.getLogger(__name__)
 
@@ -154,13 +164,15 @@ async def close_store() -> None:
         _executor = None
 
 
-async def init_schema() -> None:
-    def _work():
-        conn = _connection()
-        for statement in SCHEMA_STATEMENTS:
-            conn.execute(statement)
+def _apply_schema(conn) -> None:
+    """Runs on the database thread. Also called after a restore, since a
+    restored store may predate an index this version expects."""
+    for statement in SCHEMA_STATEMENTS:
+        conn.execute(statement)
 
-    await _on_db_thread(_work)
+
+async def init_schema() -> None:
+    await _on_db_thread(lambda: _apply_schema(_connection()))
     logger.info("Applied %d schema statements", len(SCHEMA_STATEMENTS))
 
 
@@ -258,6 +270,185 @@ async def run_console(query: str, **params) -> list[dict]:
                 f"({summary}) and was rolled back — nothing was saved."
             )
         return rows
+
+    return await _on_db_thread(_work)
+
+
+# --------------------------------------------------------------------------
+# Backup and restore
+#
+# The store is a directory, not a single file, so a backup is a gzipped tar of
+# that directory rather than a `.rl` bundle. `relate clone` does produce a
+# one-file bundle, but it is a CLI command and the Python wheel ships no
+# binary, so using it would mean installing the Relate CLI into the image for
+# this one feature. A tar of the directory needs nothing that is not already
+# here, and restores identically — constraints, fulltext indexes and all.
+#
+# Both operations run on the database thread, which is what makes them safe:
+# the executor has a single worker, so no query can be running while the store
+# is being read or swapped. No locking of our own is needed or possible.
+# --------------------------------------------------------------------------
+
+# The archive member describing the backup itself. Informational — a restore
+# works without it, since backups may also be made by hand with `tar`.
+BACKUP_MANIFEST = "openabox-backup.json"
+
+# The directory inside the archive holding the store.
+BACKUP_ROOT = "graph"
+
+
+class RestoreError(RuntimeError):
+    """An uploaded archive could not be made into a working store."""
+
+
+def _store_path() -> FsPath:
+    return FsPath(config.RELATE_DATABASE)
+
+
+def _counts(conn) -> dict:
+    row = conn.execute(
+        "MATCH (n) WITH count(n) AS nodes "
+        "OPTIONAL MATCH ()-[r]->() RETURN nodes, count(r) AS relationships"
+    ).single()
+    return dict(row) if row else {"nodes": 0, "relationships": 0}
+
+
+async def backup_to_file(dest: str) -> dict:
+    """Write a gzipped tar of the whole store to `dest`.
+
+    `flush()` first, so the archive contains a store whose write-ahead log has
+    been pushed down rather than one caught mid-write.
+    """
+    def _work():
+        conn = _connection()
+        conn.flush()
+        counts = _counts(conn)
+        store = _store_path()
+        meta = {
+            "application": "OpenABox",
+            "version": __version__,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            **counts,
+        }
+        with tarfile.open(dest, "w:gz") as tar:
+            tar.add(store, arcname=BACKUP_ROOT)
+            payload = json.dumps(meta, indent=2).encode()
+            info = tarfile.TarInfo(BACKUP_MANIFEST)
+            info.size = len(payload)
+            tar.addfile(info, io.BytesIO(payload))
+        return {**counts, "bytes": os.path.getsize(dest)}
+
+    return await _on_db_thread(_work)
+
+
+def _locate_store(extracted: FsPath) -> FsPath:
+    """Find the store inside an extracted archive.
+
+    Accepts an archive made by this app (a `graph/` directory beside a
+    manifest), one made by hand from the store directory under any name, and
+    one whose members sit at the archive root.
+    """
+    if (extracted / "manifest.json").is_file():
+        return extracted
+    candidates = [
+        d for d in sorted(extracted.iterdir())
+        if d.is_dir() and (d / "manifest.json").is_file()
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        raise RestoreError(
+            "That archive does not contain a Relate store — no manifest.json "
+            "was found in it."
+        )
+    raise RestoreError(
+        f"That archive contains {len(candidates)} stores; it should contain one."
+    )
+
+
+async def restore_from_file(src: str) -> dict:
+    """Replace the live store with the one in the gzipped tar at `src`.
+
+    The order matters, and is the whole safety argument: the candidate is
+    extracted and *opened read-only to prove it works* before the running store
+    is touched at all. Only then is the live connection closed and the
+    directory swapped. If the swap or the reopen fails, the previous store is
+    moved back and reopened, so a bad archive cannot leave the app with no
+    graph.
+    """
+    def _work():
+        global _conn
+        store = _store_path()
+        staging = store.parent / f".restore-{os.getpid()}"
+        previous = store.parent / f"{store.name}.replaced"
+        shutil.rmtree(staging, ignore_errors=True)
+
+        try:
+            # 1. Unpack. filter="data" refuses absolute paths, parent-directory
+            #    escapes and symlinks, so a hostile archive cannot write
+            #    outside the staging directory.
+            try:
+                with tarfile.open(src, "r:gz") as tar:
+                    tar.extractall(staging, filter="data")
+            except tarfile.TarError as exc:
+                raise RestoreError(f"Not a readable .tar.gz archive: {exc}") from exc
+
+            candidate = _locate_store(staging)
+
+            # 2. Prove it opens and is readable, while the live store is still
+            #    serving. A read-only open neither creates nor writes.
+            try:
+                probe = relate.connect(str(candidate), read_only=True)
+            except Exception as exc:
+                raise RestoreError(
+                    f"The store in that archive could not be opened: {exc}"
+                ) from exc
+            try:
+                incoming = _counts(probe)
+            finally:
+                probe.close()
+
+            # 3. Swap. Everything from here is undone by the rollback below.
+            if _conn is not None:
+                _conn.close()
+                _conn = None
+            shutil.rmtree(previous, ignore_errors=True)
+            swapped = False
+            try:
+                if store.exists():
+                    os.rename(store, previous)
+                os.rename(candidate, store)
+                swapped = True
+                _conn = relate.connect(str(store))
+                _apply_schema(_conn)
+                restored = _counts(_conn)
+            except Exception as exc:
+                logger.exception("Restore failed after the swap; rolling back")
+                try:
+                    if _conn is not None:
+                        _conn.close()
+                        _conn = None
+                    if swapped and store.exists():
+                        shutil.rmtree(store, ignore_errors=True)
+                    if previous.exists():
+                        os.rename(previous, store)
+                    _conn = relate.connect(str(store))
+                except Exception:
+                    logger.exception("Rollback failed; the store needs attention")
+                    raise RestoreError(
+                        "The restore failed and the previous graph could not be "
+                        "put back. The store is at "
+                        f"{previous}; the application needs a restart."
+                    ) from exc
+                raise RestoreError(f"Restore failed and was rolled back: {exc}") from exc
+
+            logger.info(
+                "Restored store: %s nodes, %s relationships",
+                restored.get("nodes"), restored.get("relationships"),
+            )
+            return {**restored, "archive": incoming, "previous_store": str(previous)}
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
     return await _on_db_thread(_work)
 

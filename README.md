@@ -13,7 +13,7 @@ See [Installation](#installation) to get it running.
 
 ## Version
 
-**0.10.1** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
+**0.11.0** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
 
 The version is defined once, in [`api/app/version.py`](api/app/version.py), and
 everything else reads it from there:
@@ -23,13 +23,13 @@ everything else reads it from there:
 | `GET /health` | `version` field |
 | `GET /docs` (OpenAPI) | FastAPI `version` |
 | Web UI header | fetched from `/health`, never hardcoded |
-| Git | annotated tag `v0.10.1` |
+| Git | annotated tag `v0.11.0` |
 
 The licence follows the same route — `__license__` in the same file, reported
 by `/health`, rendered in `/docs` and in the UI footer.
 
 Nothing duplicates the string, so the UI cannot drift from the backend that is
-actually running — if the header says `v0.10.1`, that is the code answering.
+actually running — if the header says `v0.11.0`, that is the code answering.
 
 ## Status
 
@@ -46,6 +46,8 @@ actually running — if the header says `v0.10.1`, that is the code answering.
 | Financial history panel | Verified on full, abbreviated and micro filings |
 | Person search (shareholders, directors) | Verified in a browser against live graph data |
 | Table browser (11 tables, filters, CSV) | Routes and query building verified; Cypher not yet run against live data |
+| About page | Verified in a browser |
+| Backup and restore (download, upload, rollback) | Verified in a browser and over HTTP, including malformed and hostile archives |
 | Staatsblad ingestion (changes between filings) | Not started |
 
 Verified on a live ingestion of 10 companies: 336 establishments resolved to
@@ -216,9 +218,59 @@ docker compose down       # stop; the graph is kept
 docker compose down -v    # stop and delete the graph volume as well
 ```
 
-The cached graph lives in the `relate-data` volume, as a plain directory. Back
-it up by archiving the volume while the stack is stopped — nothing in it is
-recoverable from this repo, only by re-querying the registers.
+The cached graph lives in the `relate-data` volume, as a plain directory —
+nothing in it is recoverable from this repo, only by re-querying the registers.
+See [Backup and restore](#backup-and-restore) for how to get a copy of it
+without stopping anything.
+
+### Backup and restore
+
+The **About** tab in the app has a *Download backup* button and a *Restore from
+backup* button, which is the whole feature for most purposes. Backing up is
+safe while the app is in use.
+
+A backup is a gzipped tar of the store directory, not a `.rl` bundle. Relate
+can produce a single-file bundle with `relate clone`, but that is a CLI command
+and the Python package ships no binary, so using it would mean installing the
+Relate CLI into the image for this one feature. The tar holds the same thing:
+nodes, relationships, constraints and the fulltext indexes. Unpack it anywhere
+and Relate opens it directly, with or without OpenABox.
+
+The same two operations over HTTP:
+
+```bash
+curl -OJ http://localhost:8000/api/backup
+```
+
+```bash
+curl -X POST --data-binary @openabox-graph-20261126-154943.tar.gz http://localhost:8000/api/restore
+```
+
+An archive made by hand restores just as well, so a backup taken before this
+version — or one made straight from the volume — is still usable:
+
+```bash
+docker compose exec api tar czf - -C /data graph > graph-backup.tar.gz
+```
+
+**Restoring replaces the entire graph.** What makes that safe is the order of
+operations rather than the confirmation dialog: the uploaded archive is
+unpacked into a staging directory and *opened read-only to prove it is a
+working store* before the live store is touched at all. Only then is the
+connection closed and the directory swapped. If anything fails during the
+swap, the previous store is moved back and reopened. The store that was
+replaced is kept alongside as `graph.replaced` until the next restore
+overwrites it, so there is always one step back.
+
+A malformed archive, one that is not a Relate store, or one containing
+`../` path escapes is refused with a 400 and leaves the running graph
+untouched — `test_bad_archives_are_refused_and_the_graph_survives` in
+[`test_graph.py`](api/tests/test_graph.py) pins all three.
+
+Both endpoints are **unauthenticated, like the rest of the API**. On a host
+reachable by anyone else, that means anyone can download the whole graph —
+home addresses included — or replace it. This is the strongest argument yet for
+`OPENABOX_BIND=127.0.0.1`; see [Who can reach it](#who-can-reach-it).
 
 ### Inspecting the graph from a shell
 
@@ -396,6 +448,8 @@ Three ways out of the same graph, all read-only:
 - The **graph canvas** — a company's neighbourhood, expanded a node at a time.
 - The **table browser** — any entity or edge type as sortable, filterable rows,
   with CSV export.
+- The **About** tab — what the app does, where the data comes from, what you
+  need to run it, and the backup and restore controls.
 - The **Cypher console** — arbitrary queries, run in a transaction that is
   **always rolled back**, so read-only is enforced by the engine rather than by
   pattern-matching for dangerous keywords.

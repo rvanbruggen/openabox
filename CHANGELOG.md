@@ -3,6 +3,58 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.11.0] — 2026-11-26
+
+### Added
+- **An About tab.** A third view beside Graph and Table, explaining what the
+  application does, which register supplies what (and what neither supplies),
+  how the cache-first rule works, and what someone needs in order to run it —
+  Docker, and a free CBE API key. It states plainly that there is no login in
+  front of the API and that filings contain private individuals' home
+  addresses. The running version is read from `/health` like everything else,
+  so the page cannot claim a version the backend is not serving.
+- **Backup and restore, from the About tab or over HTTP.**
+  `GET /api/backup` streams the whole graph as a gzipped tar;
+  `POST /api/restore` takes one back and replaces the graph with it. Backing up
+  is safe while the app is in use.
+
+  The archive is a tar of the store directory rather than a `.rl` bundle.
+  Relate's single-file bundle is produced by `relate clone`, a CLI command, and
+  the Python wheel ships no binary — using it would have meant installing the
+  Relate CLI into the image for this one feature. The tar carries the same
+  thing: nodes, relationships, constraints and the fulltext indexes. It opens
+  directly in Relate without OpenABox, and an archive made by hand with `tar`
+  restores just as well as one this app produced.
+
+  Restore is ordered so that a bad archive cannot cost you the graph: it is
+  unpacked into a staging directory and opened read-only to prove it is a
+  working store *before* the live store is touched. Only then is the connection
+  closed and the directory swapped, and a failure during the swap moves the
+  previous store back and reopens it. The replaced store is kept as
+  `graph.replaced` until the next restore. A file that is not a gzip, an
+  archive with no store in it, and one containing `../` path escapes are each
+  refused with a 400, with the running graph untouched.
+
+  Both operations run on the database thread. Since the executor has a single
+  worker, no query can be in flight while the store is read or swapped, so no
+  locking of our own is needed.
+
+- Four tests covering the round trip, replacement by a different graph,
+  hand-rolled archives, and all three malformed-archive cases.
+
+### Fixed
+- `relate.Path` (the graph path type) was shadowing `pathlib.Path` in
+  `graph.py`, which surfaced the moment anything in that module touched the
+  filesystem. The filesystem one is now imported as `FsPath`.
+- Searching while the About tab is open returns to the graph, instead of
+  filling a sidebar that About hides.
+
+### Notes
+- `/api/backup` and `/api/restore` are unauthenticated, like every other
+  endpoint. On a reachable host that means anyone can download the whole graph
+  or replace it, which makes `OPENABOX_BIND=127.0.0.1` more worth setting than
+  it already was. The About page and the README both say so.
+
 ## [0.10.1] — 2026-11-26
 
 ### Fixed

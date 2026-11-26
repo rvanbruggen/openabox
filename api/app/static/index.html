@@ -21,6 +21,7 @@
       <div class="view-switch" role="group" aria-label="View">
         <button type="button" id="view-graph" class="active" aria-pressed="true">Graph</button>
         <button type="button" id="view-table" aria-pressed="false">Table</button>
+        <button type="button" id="view-about" aria-pressed="false">About</button>
       </div>
       <div id="quota" class="quota"></div>
     </div>
@@ -146,6 +147,127 @@
           <option>250</option>
         </select>
       </div>
+    </section>
+
+    <section id="about-wrap" hidden>
+      <article class="about">
+        <h2>What OpenABox is</h2>
+        <p>
+          A lookup and graph exploration tool for the Belgian company register.
+          Search for a company, see who owns it, who sits on its board, where it
+          is registered, and which other companies share that address — then
+          follow any of those links to the next company and keep going.
+        </p>
+        <p>
+          It is <strong>self-hosted</strong>. It runs on your machine or your
+          network, and the graph it builds never leaves the host you put it on.
+          Nothing is sent anywhere except the register lookups themselves.
+        </p>
+
+        <h2>Where the data comes from</h2>
+        <p>Two public sources, which know different things:</p>
+        <dl class="about-sources">
+          <dt>CBE / KBO register <span class="src-note">via cbeapi.be</span></dt>
+          <dd>
+            That a company exists, its name and legal form, its registered
+            address, its establishments, its NACE activity codes and its status.
+            It holds nothing about ownership or people.
+          </dd>
+          <dt>National Bank — Central Balance Sheet Office</dt>
+          <dd>
+            Annual accounts, filed as structured XBRL: shareholders, directors,
+            participations, the auditor, and the balance sheet and P&amp;L
+            figures. This is the only source for people.
+          </dd>
+        </dl>
+        <p>
+          Neither knows what the other holds. They meet in the graph, on the CBE
+          number that both use.
+        </p>
+
+        <h2>How it works</h2>
+        <p>
+          Every lookup is <strong>cache-first</strong>. A remote source is asked
+          once; after that the answer comes from your own graph, which is why
+          exploring is instant and does not burn through an API quota. Tick
+          <em>live</em> next to the search box to force a re-query when you think
+          a record has changed.
+        </p>
+        <p>
+          The graph is <a href="https://relatedb.ai" target="_blank" rel="noopener">Relate</a>,
+          embedded directly in the application — there is no database server to
+          run and no second container. Everything you see here is one process
+          and one directory on disk.
+        </p>
+
+        <h2>Getting it running</h2>
+        <p>You need two things:</p>
+        <ol class="about-steps">
+          <li>
+            <strong>Docker</strong>, with Compose v2.24 or newer, and about
+            300&nbsp;MB of free memory.
+          </li>
+          <li>
+            <strong>A CBE API key</strong>, free from
+            <a href="https://cbeapi.be" target="_blank" rel="noopener">cbeapi.be</a>.
+            Put it in <code>.env</code> as <code>CBE_API_KEY</code>. Without it
+            the app still runs and still answers from whatever the graph already
+            holds, but no new company can be looked up.
+          </li>
+        </ol>
+        <p>
+          Then <code>docker compose up -d --build</code>. The National Bank data
+          needs no credentials at all, though you can set
+          <code>CBSO_SUBSCRIPTION_KEY</code> to use the NBB's official web
+          services instead of the public portal.
+        </p>
+        <p class="about-warn">
+          <strong>There is no login in front of this application.</strong>
+          Anyone who can reach it can read the graph, and filings contain private
+          individuals' home addresses. Set <code>OPENABOX_BIND=127.0.0.1</code>
+          in <code>.env</code> to keep it to the machine it runs on.
+        </p>
+
+        <h2>Backup and restore</h2>
+        <p>
+          The whole graph is one directory on disk, so a backup is a single
+          archive of it — nodes, relationships, constraints and indexes
+          together. Unpack it anywhere and the Relate CLI opens it directly; it
+          does not need OpenABox.
+        </p>
+        <div class="about-data">
+          <div class="data-action">
+            <button type="button" id="backup-download">Download backup</button>
+            <p class="hint">
+              A <code>.tar.gz</code> of the graph as it stands. Safe to run while
+              you are using the app.
+            </p>
+          </div>
+          <div class="data-action">
+            <button type="button" id="restore-pick" class="secondary">Restore from backup…</button>
+            <input type="file" id="restore-file" accept=".gz,.tgz,application/gzip" hidden>
+            <p class="hint">
+              <strong>Replaces everything currently in the graph.</strong> The
+              archive is checked and opened before anything is replaced, and the
+              store it supersedes is kept on disk as <code>graph.replaced</code>.
+            </p>
+          </div>
+        </div>
+        <p id="data-status" class="data-status" hidden></p>
+
+        <h2>Licence and data</h2>
+        <p>
+          OpenABox is MIT licensed and provided as is, without warranty or
+          guarantee of any kind. The register data comes from third parties and
+          is not guaranteed to be accurate, complete or current — if a figure
+          matters, check it against the original filing, which every financial
+          figure in the app links to.
+        </p>
+        <p class="about-version">
+          You are running version <span id="about-version">…</span> ·
+          <a href="https://github.com/rvanbruggen/openabox" target="_blank" rel="noopener">source on GitHub</a>
+        </p>
+      </article>
     </section>
 
     <aside id="financials" hidden>
