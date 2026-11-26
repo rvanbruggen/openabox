@@ -11,6 +11,25 @@ there is no database server to operate. Nothing is sent anywhere except the
 register lookups themselves, and the graph never leaves the host you put it on.
 See [Installation](#installation) to get it running.
 
+## Screenshots
+
+**Graph** — a search for *waterlink* finds two companies registered at the same
+address. The canvas shows each with its establishments, activity codes, legal
+form and situation, and the shared `Address` node that links them. The panel on
+the right holds the financial history read from the National Bank filings.
+
+![The graph view, showing two companies that share a registered address](docs/screenshots/graph.webp)
+
+**Table** — the same companies as rows, filtered by name, with the selected
+record's properties on the left and its filed figures on the right.
+
+![The table view, listing companies held in the local graph](docs/screenshots/table.webp)
+
+**About** — where the data comes from, how the cache works, and the version and
+licence of the code that is running.
+
+![The About page](docs/screenshots/about.webp)
+
 ## Version
 
 **0.11.2** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
