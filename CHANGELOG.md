@@ -3,6 +3,62 @@
 All notable changes to OpenABox. Versions follow [semantic versioning](https://semver.org).
 While the major version is 0, the interface may change between minor versions.
 
+## [0.12.0] — 2026-11-26
+
+### Fixed
+- **Backups taken while the app was running were not guaranteed to be
+  consistent.** Versions 0.11.0 to 0.11.2 tarred the store directory from under
+  a live writer, and the About page called that safe. Relate's storage
+  documentation says a copy of a directory store is a complete backup only
+  while no process has it open, because a copy cannot tell whether a commit is
+  in flight — so there was a window in which a backup could capture a torn
+  state. It passed every test I ran, which is exactly why it shipped. Backups
+  are now taken with `relate clone`, the method documented as consistent
+  against a store that is being written.
+
+### Changed
+- **A backup is now a native `.rl` bundle, not a `.tar.gz`.** One file that any
+  Relate tool opens directly — `relate query --database openabox-graph-….rl` —
+  with nothing to unpack and no OpenABox needed. Clone reads the write-ahead
+  log, so a company ingested a second before the backup is in it, and it needs
+  no pause: the alternative fix, closing the store around a tar, would have
+  cost about 270 ms of downtime per backup on a 50,000-node store.
+- The image installs the Relate CLI (~35 MB) to do this. It is downloaded in
+  the Dockerfile from a pinned release asset and verified against the SHA-256
+  the release publishes, rather than piping an install script into a shell, so
+  the build fails on an unexpected binary instead of running it. `TARGETARCH`
+  picks amd64 or arm64; the download uses the Python already in the image, so
+  there is no apt layer for curl.
+- Restore accepts `.rl` bundles, the `.tar.gz` backups that 0.11.0 to 0.11.2
+  produced, and an archive made by hand from the store directory. The format is
+  decided by the file's leading bytes, not its name.
+- **Both fulltext searches use the `SEARCH` clause** instead of the deprecated
+  `db.index.fulltext.queryNodes`. `LIMIT` is required inside the clause, so the
+  row cap moved from the end of each query into the search itself; it now caps
+  index hits rather than output rows, which is the same number here because the
+  joins collapse back to one row per result.
+
+### Added
+- Three regression tests for bugs found while building this:
+  a bundle must be identified by its leading bytes rather than its filename
+  (an upload arrives in a temp file whose name says nothing, and `relate clone`
+  reads the layout from the path extension — the round-trip test missed this
+  because it passes a path already ending in `.rl`); CLI errors must survive
+  being reported (the CLI appends a `hint:` line for coding agents, so taking
+  the last line of stderr reported the hint and discarded the real error); and
+  a store must be recognised before it has ever checkpointed, since
+  `manifest.json` is written by a checkpoint and a young store has only its
+  write-ahead log.
+
+### Notes
+- The live store stays a directory. A `.rl` refuses a read-only open while a
+  writer holds it, so making the store itself a bundle would cost both the
+  shell inspection described in the README and the pause-free cloning this
+  release depends on.
+- `relate clone --to-snapshot-format json` converts a store to a readable
+  `graph.json`, if you ever want to look at the whole graph as text. It is
+  about four times the size of the parquet form.
+
 ## [0.11.2] — 2026-11-26
 
 ### Fixed

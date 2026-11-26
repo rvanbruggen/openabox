@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -106,8 +107,9 @@ def test_fulltext_index_answers_name_search():
     try:
         _seed()
         rows = _run(graph.run_read(
-            "CALL db.index.fulltext.queryNodes('company_names', $term) "
-            "YIELD node, score RETURN node AS company, score", term="Colruyt"))
+            "MATCH (c:Company) "
+            "SEARCH c IN (FULLTEXT INDEX company_names FOR $term LIMIT 25) "
+            "SCORE AS score RETURN c AS company, score", term="Colruyt"))
         assert len(rows) == 1, rows
         assert rows[0]["company"]["denomination"] == "Colruyt Group"
     finally:
@@ -414,18 +416,14 @@ def test_backup_round_trip_preserves_everything():
         before = _run(graph.run_read(
             "MATCH (n) WITH count(n) AS nodes MATCH ()-[r]->() RETURN nodes, count(r) AS rels"))[0]
 
-        archive = os.path.join(tmp, "backup.tar.gz")
+        archive = os.path.join(tmp, "backup.rl")
         stats = _run(graph.backup_to_file(archive))
         assert stats["nodes"] == before["nodes"], stats
         assert os.path.getsize(archive) > 0
 
-        with tarfile.open(archive) as tar:
-            names = tar.getnames()
-            assert graph.BACKUP_MANIFEST in names, names[:5]
-            assert any(n.startswith(graph.BACKUP_ROOT) for n in names)
-            meta = json.loads(tar.extractfile(graph.BACKUP_MANIFEST).read())
-        assert meta["application"] == "OpenABox"
-        assert meta["nodes"] == before["nodes"]
+        # a real .rl bundle, not a tar wearing the extension
+        with open(archive, "rb") as handle:
+            assert handle.read(8) == graph.RL_MAGIC, "not a .rl bundle"
 
         # wipe the live graph, then restore it
         _run(graph.run_write("MATCH (n) DETACH DELETE n"))
@@ -440,8 +438,9 @@ def test_backup_round_trip_preserves_everything():
             "SHOW CONSTRAINTS YIELD name RETURN name"))}
         assert "company_cbe" in cons, cons
         hits = _run(graph.run_read(
-            "CALL db.index.fulltext.queryNodes('company_names', 'Original') "
-            "YIELD node RETURN count(node) AS n"))
+            "MATCH (c:Company) "
+            "SEARCH c IN (FULLTEXT INDEX company_names FOR 'Original' LIMIT 100) "
+            "SCORE AS score RETURN count(c) AS n"))
         assert hits[0]["n"] == 40, hits
         _run(graph.run_write("MERGE (c:Company {cbe_number: 'post-restore'}) RETURN 1"))
     finally:
@@ -452,7 +451,7 @@ def test_restore_replaces_the_graph_with_a_different_one():
     tmp = _fresh_store()
     try:
         _seed_named("Incoming", 7)
-        archive = os.path.join(tmp, "incoming.tar.gz")
+        archive = os.path.join(tmp, "incoming.rl")
         _run(graph.backup_to_file(archive))
 
         tmp2 = _fresh_store()
@@ -487,7 +486,8 @@ def test_bad_archives_are_refused_and_the_graph_survives():
             tar.addfile(info, io.BytesIO(body))
 
         cases = {
-            "not a gzip": os.path.join(tmp, "plain.tar.gz"),
+            "neither .rl nor gzip": os.path.join(tmp, "plain.bin"),
+            "truncated .rl": os.path.join(tmp, "broken.rl"),
             "no store inside": _bad_archive(
                 os.path.join(tmp, "junk.tar.gz"),
                 lambda t: add(t, "graph/hello.txt", b"hello")),
@@ -495,7 +495,9 @@ def test_bad_archives_are_refused_and_the_graph_survives():
                 os.path.join(tmp, "evil.tar.gz"),
                 lambda t: add(t, "../../escaped", b"bad")),
         }
-        pathlib.Path(cases["not a gzip"]).write_bytes(b"this is not a gzip stream")
+        pathlib.Path(cases["neither .rl nor gzip"]).write_bytes(b"this is just text")
+        # right magic, nothing behind it — the CLI has to reject this, not us
+        pathlib.Path(cases["truncated .rl"]).write_bytes(graph.RL_MAGIC + b"\x00" * 64)
 
         for label, path in cases.items():
             try:
@@ -513,20 +515,85 @@ def test_bad_archives_are_refused_and_the_graph_survives():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def test_restore_accepts_a_hand_rolled_archive():
-    """`tar czf backup.tar.gz -C /data graph` should work as well as ours —
-    the docs tell people the archive is an ordinary store directory."""
+def test_restore_still_accepts_a_tar_gz_backup():
+    """Versions 0.11.0 to 0.11.2 produced .tar.gz backups, and someone may
+    have tarred the store directory by hand. Neither should be stranded."""
     tmp = _fresh_store()
     try:
         _seed_named("Handmade", 5)
         store = os.path.join(tmp, "graph")
         archive = os.path.join(tmp, "manual.tar.gz")
-        _run(graph.run_write("RETURN 1"))  # make sure the store exists on disk
-        _run(graph.backup_to_file(os.path.join(tmp, "warm.tar.gz")))  # flushes
+        _run(graph.run_write("RETURN 1"))
         with tarfile.open(archive, "w:gz") as tar:
-            tar.add(store, arcname="graph")   # no manifest member at all
+            tar.add(store, arcname="graph")
         result = _run(graph.restore_from_file(archive))
         assert result["nodes"] > 0, result
+        assert _run(graph.run_read(
+            "MATCH (c:Company) RETURN count(c) AS n"))[0]["n"] == 5
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_restore_identifies_a_bundle_by_content_not_by_filename():
+    """An upload arrives in a temporary file whose name says nothing about
+    what is in it. `relate clone` picks the source layout from the path
+    extension, so a bundle handed over as `upload-xyz.tmp` was rejected as a
+    missing directory store — a bug the round-trip test missed entirely,
+    because it passes a path that already ends in .rl."""
+    tmp = _fresh_store()
+    try:
+        _seed_named("Misnamed", 11)
+        proper = os.path.join(tmp, "backup.rl")
+        _run(graph.backup_to_file(proper))
+
+        for misleading in ("upload-xyz.tmp", "backup.tar.gz", "noextension"):
+            disguised = os.path.join(tmp, misleading)
+            shutil.copyfile(proper, disguised)
+            tmp2 = _fresh_store()
+            try:
+                _seed_named("Resident", 3)
+                result = _run(graph.restore_from_file(disguised))
+                assert result["nodes"] > 0, (misleading, result)
+                assert _run(graph.run_read(
+                    "MATCH (c:Company) RETURN count(c) AS n"))[0]["n"] == 11, misleading
+            finally:
+                shutil.rmtree(tmp2, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_cli_errors_are_reported_not_swallowed():
+    """The CLI appends a 'hint:' line for coding agents. Reporting the last
+    line of stderr therefore reports the hint and discards the real error."""
+    tmp = _fresh_store()
+    try:
+        _run(graph.init_schema())
+        broken = os.path.join(tmp, "broken.rl")
+        pathlib.Path(broken).write_bytes(graph.RL_MAGIC + b"\x00" * 64)
+        try:
+            _run(graph.restore_from_file(broken))
+            raise AssertionError("a truncated bundle should not restore")
+        except graph.RestoreError as exc:
+            assert "hint:" not in str(exc), f"the hint leaked: {exc}"
+            assert "agent-feedback" not in str(exc), f"the hint leaked: {exc}"
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def test_backup_is_openable_by_the_relate_cli_alone():
+    """The point of the .rl: someone with the backup and no OpenABox can read
+    their own data."""
+    tmp = _fresh_store()
+    try:
+        _seed_named("Portable", 9)
+        archive = os.path.join(tmp, "portable.rl")
+        _run(graph.backup_to_file(archive))
+        out = subprocess.run(
+            [graph.RELATE_CLI, "--database", archive, "--json",
+             "MATCH (c:Company) RETURN count(c) AS n"],
+            capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr[:300]
+        assert "9" in out.stdout, out.stdout[:300]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

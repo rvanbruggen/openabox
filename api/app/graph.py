@@ -27,8 +27,6 @@ no `--workers` above 1. The second one to start would get `storage locked`.
 
 import asyncio
 import concurrent.futures
-import io
-import json
 import logging
 import os
 import shutil
@@ -277,24 +275,35 @@ async def run_console(query: str, **params) -> list[dict]:
 # --------------------------------------------------------------------------
 # Backup and restore
 #
-# The store is a directory, not a single file, so a backup is a gzipped tar of
-# that directory rather than a `.rl` bundle. `relate clone` does produce a
-# one-file bundle, but it is a CLI command and the Python wheel ships no
-# binary, so using it would mean installing the Relate CLI into the image for
-# this one feature. A tar of the directory needs nothing that is not already
-# here, and restores identically — constraints, fulltext indexes and all.
+# Backups are native .rl bundles, produced by `relate clone`. Three reasons
+# that is worth a 35 MB binary in the image rather than tarring the store
+# directory:
 #
-# Both operations run on the database thread, which is what makes them safe:
-# the executor has a single worker, so no query can be running while the store
-# is being read or swapped. No locking of our own is needed or possible.
+# 1. A plain copy of a directory store is a complete backup only while no
+#    process has it open — a copy cannot tell whether a commit is in flight.
+#    This application holds the writer lease for as long as it runs, so a tar
+#    taken from a live store has a window in which it captures a torn state.
+#    `clone` is documented as consistent against a directory being written.
+# 2. It needs no pause. Closing the store around a tar would also be correct,
+#    but costs a few hundred milliseconds of downtime per backup.
+# 3. A .rl is one file that any Relate tool opens directly — `relate query
+#    --database backup.rl` — with nothing to unpack first.
+#
+# Restore still accepts the .tar.gz backups that versions 0.11.0 to 0.11.2
+# produced, so an existing backup is not stranded by the change.
 # --------------------------------------------------------------------------
 
-# The archive member describing the backup itself. Informational — a restore
-# works without it, since backups may also be made by hand with `tar`.
-BACKUP_MANIFEST = "openabox-backup.json"
+# Overridable so the tests can point at a CLI that is not on PATH.
+RELATE_CLI = os.environ.get("RELATE_CLI", "relate")
 
-# The directory inside the archive holding the store.
-BACKUP_ROOT = "graph"
+# Leading bytes that identify what someone uploaded. A .rl bundle's superblock
+# magic, and gzip's.
+RL_MAGIC = b"MDBCLB01"
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+class BackupError(RuntimeError):
+    """The store could not be copied."""
 
 
 class RestoreError(RuntimeError):
@@ -313,102 +322,157 @@ def _counts(conn) -> dict:
     return dict(row) if row else {"nodes": 0, "relationships": 0}
 
 
+async def _relate(*args: str) -> str:
+    """Run the Relate CLI. Off the database thread — it reads the store
+    directory itself and never touches our connection."""
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            RELATE_CLI, *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise BackupError(
+            f"The Relate CLI ({RELATE_CLI}) is not installed in this image. "
+            "Backup and restore need it; rebuild with `docker compose build`."
+        ) from exc
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        # The CLI appends an advisory "hint:" line addressed to coding agents.
+        # Taking the last line of stderr therefore reports the hint and throws
+        # the actual error away, which is worse than useless when something
+        # fails. Keep the real lines, in order.
+        lines = [
+            line.strip()
+            for line in (err or out).decode(errors="replace").splitlines()
+            if line.strip() and not line.strip().startswith("hint:")
+        ]
+        raise BackupError(lines[0] if lines else f"relate {args[0]} failed")
+    return out.decode(errors="replace")
+
+
 async def backup_to_file(dest: str) -> dict:
-    """Write a gzipped tar of the whole store to `dest`.
+    """Clone the store into a .rl bundle at `dest`, which must not exist.
 
-    `flush()` first, so the archive contains a store whose write-ahead log has
-    been pushed down rather than one caught mid-write.
+    No pause and no flush: clone reads the write-ahead log, so a commit made
+    since the last checkpoint is in the backup.
     """
-    def _work():
-        conn = _connection()
-        conn.flush()
-        counts = _counts(conn)
-        store = _store_path()
-        meta = {
-            "application": "OpenABox",
-            "version": __version__,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            **counts,
-        }
-        with tarfile.open(dest, "w:gz") as tar:
-            tar.add(store, arcname=BACKUP_ROOT)
-            payload = json.dumps(meta, indent=2).encode()
-            info = tarfile.TarInfo(BACKUP_MANIFEST)
-            info.size = len(payload)
-            tar.addfile(info, io.BytesIO(payload))
-        return {**counts, "bytes": os.path.getsize(dest)}
+    store = _store_path()
+    if not store.exists():
+        raise BackupError("There is no store to back up yet.")
+    await _relate("clone", str(store), dest)
+    counts = await _on_db_thread(lambda: _counts(_connection()))
+    return {**counts, "bytes": os.path.getsize(dest)}
 
-    return await _on_db_thread(_work)
+
+def _looks_like_a_store(path: FsPath) -> bool:
+    """Whether a directory holds a Relate store.
+
+    `manifest.json` alone is not the test: it is written by a checkpoint, so a
+    store that has never checkpointed — one tarred minutes after it was
+    created — has only its write-ahead log and lock files. Either marker is
+    enough, and a directory with neither is not a store.
+    """
+    return (path / "manifest.json").is_file() or (path / "wal").is_dir()
 
 
 def _locate_store(extracted: FsPath) -> FsPath:
-    """Find the store inside an extracted archive.
+    """Find the store inside an extracted .tar.gz.
 
-    Accepts an archive made by this app (a `graph/` directory beside a
-    manifest), one made by hand from the store directory under any name, and
+    Accepts an archive made by an earlier version (a `graph/` directory beside
+    a manifest), one made by hand from the store directory under any name, and
     one whose members sit at the archive root.
     """
-    if (extracted / "manifest.json").is_file():
+    if _looks_like_a_store(extracted):
         return extracted
     candidates = [
         d for d in sorted(extracted.iterdir())
-        if d.is_dir() and (d / "manifest.json").is_file()
+        if d.is_dir() and _looks_like_a_store(d)
     ]
     if len(candidates) == 1:
         return candidates[0]
     if not candidates:
         raise RestoreError(
-            "That archive does not contain a Relate store — no manifest.json "
-            "was found in it."
+            "That archive does not contain a Relate store — nothing in it "
+            "looks like one."
         )
     raise RestoreError(
         f"That archive contains {len(candidates)} stores; it should contain one."
     )
 
 
-async def restore_from_file(src: str) -> dict:
-    """Replace the live store with the one in the gzipped tar at `src`.
+async def _materialise(src: str, candidate: FsPath, staging: FsPath) -> FsPath:
+    """Turn whatever was uploaded into a directory store at `candidate`."""
+    with open(src, "rb") as handle:
+        head = handle.read(8)
 
-    The order matters, and is the whole safety argument: the candidate is
-    extracted and *opened read-only to prove it works* before the running store
-    is touched at all. Only then is the live connection closed and the
-    directory swapped. If the swap or the reopen fails, the previous store is
-    moved back and reopened, so a bad archive cannot leave the app with no
-    graph.
-    """
-    def _work():
-        global _conn
-        store = _store_path()
-        staging = store.parent / f".restore-{os.getpid()}"
-        previous = store.parent / f"{store.name}.replaced"
-        shutil.rmtree(staging, ignore_errors=True)
-
+    if head.startswith(RL_MAGIC):
+        # `relate clone` picks the source layout from the path: a name ending
+        # in .rl is a bundle, anything else is a directory. The upload landed
+        # in a temporary file whose name says nothing, so give the CLI a path
+        # that does. A link rather than a copy, since the bundle can be large;
+        # a copy is the fallback where linking is refused.
+        source = staging / "upload.rl"
         try:
-            # 1. Unpack. filter="data" refuses absolute paths, parent-directory
-            #    escapes and symlinks, so a hostile archive cannot write
-            #    outside the staging directory.
-            try:
-                with tarfile.open(src, "r:gz") as tar:
-                    tar.extractall(staging, filter="data")
-            except tarfile.TarError as exc:
-                raise RestoreError(f"Not a readable .tar.gz archive: {exc}") from exc
+            os.link(src, source)
+        except OSError:
+            shutil.copyfile(src, source)
+        try:
+            await _relate("clone", str(source), str(candidate))
+        except BackupError as exc:
+            raise RestoreError(f"That .rl bundle could not be opened: {exc}") from exc
+        return candidate
 
-            candidate = _locate_store(staging)
+    if head.startswith(GZIP_MAGIC):
+        # A backup from 0.11.0–0.11.2, or one someone tarred by hand.
+        unpacked = staging / "unpacked"
+        try:
+            with tarfile.open(src, "r:gz") as tar:
+                # filter="data" refuses absolute paths, parent-directory
+                # escapes and symlinks, so a hostile archive cannot write
+                # outside the staging directory.
+                tar.extractall(unpacked, filter="data")
+        except tarfile.TarError as exc:
+            raise RestoreError(f"Not a readable .tar.gz archive: {exc}") from exc
+        return _locate_store(unpacked)
 
-            # 2. Prove it opens and is readable, while the live store is still
-            #    serving. A read-only open neither creates nor writes.
+    raise RestoreError(
+        "That file is neither a .rl bundle nor a .tar.gz archive."
+    )
+
+
+async def restore_from_file(src: str) -> dict:
+    """Replace the live store with the one in the uploaded file.
+
+    The order is the safety argument: the upload is turned into a directory
+    store off to one side and *opened read-only to prove it works* before the
+    running store is touched at all. Only then is the connection closed and the
+    directory swapped. If the swap or the reopen fails, the previous store is
+    moved back and reopened, so a bad upload cannot leave the app with no graph.
+    """
+    store = _store_path()
+    staging = store.parent / f".restore-{os.getpid()}"
+    candidate = staging / "candidate"
+    previous = store.parent / f"{store.name}.replaced"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True, exist_ok=True)
+
+    try:
+        candidate = await _materialise(src, candidate, staging)
+
+        def _swap():
+            global _conn
             try:
                 probe = relate.connect(str(candidate), read_only=True)
             except Exception as exc:
                 raise RestoreError(
-                    f"The store in that archive could not be opened: {exc}"
+                    f"The store in that file could not be opened: {exc}"
                 ) from exc
             try:
                 incoming = _counts(probe)
             finally:
                 probe.close()
 
-            # 3. Swap. Everything from here is undone by the rollback below.
             if _conn is not None:
                 _conn.close()
                 _conn = None
@@ -417,7 +481,7 @@ async def restore_from_file(src: str) -> dict:
             try:
                 if store.exists():
                     os.rename(store, previous)
-                os.rename(candidate, store)
+                shutil.move(str(candidate), str(store))
                 swapped = True
                 _conn = relate.connect(str(store))
                 _apply_schema(_conn)
@@ -437,20 +501,21 @@ async def restore_from_file(src: str) -> dict:
                     logger.exception("Rollback failed; the store needs attention")
                     raise RestoreError(
                         "The restore failed and the previous graph could not be "
-                        "put back. The store is at "
-                        f"{previous}; the application needs a restart."
+                        f"put back. The store it replaced is at {previous}; the "
+                        "application needs a restart."
                     ) from exc
                 raise RestoreError(f"Restore failed and was rolled back: {exc}") from exc
 
             logger.info(
                 "Restored store: %s nodes, %s relationships",
-                restored.get("nodes"), restored.get("relationships"),
+                restored.get("nodes"),
+                restored.get("relationships"),
             )
             return {**restored, "archive": incoming, "previous_store": str(previous)}
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
 
-    return await _on_db_thread(_work)
+        return await _on_db_thread(_swap)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
 
 
 def collect_graph(rows) -> dict:

@@ -32,7 +32,7 @@ licence of the code that is running.
 
 ## Version
 
-**0.11.2** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
+**0.12.0** — see [CHANGELOG.md](CHANGELOG.md) for what is in it.
 
 The version is defined once, in [`api/app/version.py`](api/app/version.py), and
 everything else reads it from there:
@@ -42,13 +42,13 @@ everything else reads it from there:
 | `GET /health` | `version` field |
 | `GET /docs` (OpenAPI) | FastAPI `version` |
 | Web UI header | fetched from `/health`, never hardcoded |
-| Git | annotated tag `v0.11.2` |
+| Git | annotated tag `v0.12.0` |
 
 The licence follows the same route — `__license__` in the same file, reported
 by `/health`, rendered in `/docs` and in the UI footer.
 
 Nothing duplicates the string, so the UI cannot drift from the backend that is
-actually running — if the header says `v0.11.2`, that is the code answering.
+actually running — if the header says `v0.12.0`, that is the code answering.
 
 ## Status
 
@@ -248,12 +248,21 @@ The **About** tab in the app has a *Download backup* button and a *Restore from
 backup* button, which is the whole feature for most purposes. Backing up is
 safe while the app is in use.
 
-A backup is a gzipped tar of the store directory, not a `.rl` bundle. Relate
-can produce a single-file bundle with `relate clone`, but that is a CLI command
-and the Python package ships no binary, so using it would mean installing the
-Relate CLI into the image for this one feature. The tar holds the same thing:
-nodes, relationships, constraints and the fulltext indexes. Unpack it anywhere
-and Relate opens it directly, with or without OpenABox.
+A backup is a native Relate **`.rl` bundle**, produced by `relate clone`: one
+file holding nodes, relationships, constraints and the fulltext indexes. Any
+Relate tool opens it directly, with no OpenABox involved and nothing to unpack:
+
+```bash
+relate query --database openabox-graph-20261126-162959.rl "MATCH (c:Company) RETURN count(c)"
+```
+
+This is why the image carries the Relate CLI. The Python package ships the
+engine but no binary, and `clone` is the only copy method documented as
+consistent against a store that is open — which this one always is, because the
+application holds the writer lease for as long as it runs. Tarring the store
+directory from under a live writer has a window in which it captures a torn
+state: a plain copy cannot tell whether a commit is in flight. Versions 0.11.0
+to 0.11.2 did exactly that, which is the bug this replaces.
 
 The same two operations over HTTP:
 
@@ -262,29 +271,38 @@ curl -OJ http://localhost:8000/api/backup
 ```
 
 ```bash
-curl -X POST --data-binary @openabox-graph-20261126-154943.tar.gz http://localhost:8000/api/restore
+curl -X POST --data-binary @openabox-graph-20261126-162959.rl http://localhost:8000/api/restore
 ```
 
-An archive made by hand restores just as well, so a backup taken before this
-version — or one made straight from the volume — is still usable:
+Restore also accepts the `.tar.gz` backups that 0.11.0 to 0.11.2 produced, and
+one made by hand from the store directory, so no existing backup is stranded.
+The format is detected from the file's own leading bytes, not its name.
+
+To take a backup without the app running, use the CLI directly — `clone` is
+also how you convert between layouts, including to readable JSON:
 
 ```bash
-docker compose exec api tar czf - -C /data graph > graph-backup.tar.gz
+docker compose exec api relate clone /data/graph /data/backup.rl
+```
+
+```bash
+docker compose exec api relate clone /data/graph /data/as-json --to-snapshot-format json
 ```
 
 **Restoring replaces the entire graph.** What makes that safe is the order of
-operations rather than the confirmation dialog: the uploaded archive is
-unpacked into a staging directory and *opened read-only to prove it is a
-working store* before the live store is touched at all. Only then is the
+operations rather than the confirmation dialog: the upload is turned into a
+store off to one side and *opened read-only to prove it works* before the live
+store is touched at all. Only then is the
 connection closed and the directory swapped. If anything fails during the
 swap, the previous store is moved back and reopened. The store that was
 replaced is kept alongside as `graph.replaced` until the next restore
 overwrites it, so there is always one step back.
 
-A malformed archive, one that is not a Relate store, or one containing
-`../` path escapes is refused with a 400 and leaves the running graph
-untouched — `test_bad_archives_are_refused_and_the_graph_survives` in
-[`test_graph.py`](api/tests/test_graph.py) pins all three.
+A file that is neither a bundle nor a gzip, a truncated bundle, an archive
+with no store in it, and one containing `../` path escapes are each refused
+with a 400 and leave the running graph untouched —
+`test_bad_archives_are_refused_and_the_graph_survives` in
+[`test_graph.py`](api/tests/test_graph.py) pins all four.
 
 Both endpoints are **unauthenticated, like the rest of the API**. On a host
 reachable by anyone else, that means anyone can download the whole graph —
@@ -802,11 +820,13 @@ a further reason to keep an instance unexposed — see [Identity](#identity).
 
 This repository contains no third-party code. The five direct dependencies in
 [`api/requirements.txt`](api/requirements.txt) are fetched by pip when the
-image is built, and all are permissive and compatible with MIT:
+image is built, and the Relate CLI is downloaded in the Dockerfile from a
+pinned release asset and checked against its published SHA-256. All are
+permissive and compatible with MIT:
 
 | Dependency | Licence |
 |---|---|
-| [Relate](https://relatedb.ai) (`relate-db`) — the embedded graph store | Apache&nbsp;2.0 |
+| [Relate](https://relatedb.ai) — the embedded graph store (`relate-db`) and the CLI the image installs for backups | Apache&nbsp;2.0 |
 | FastAPI | MIT |
 | Pydantic | MIT |
 | Uvicorn | BSD&nbsp;3-Clause |

@@ -2,6 +2,7 @@ import csv
 import io
 import logging
 import os
+import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from contextlib import asynccontextmanager
@@ -150,11 +151,12 @@ async def search(
     if not refresh:
         cached = await graph.run_read(
             """
-            CALL db.index.fulltext.queryNodes('company_names', $term)
-            YIELD node, score
+            MATCH (node:Company)
+            SEARCH node IN (FULLTEXT INDEX company_names FOR $term LIMIT 25)
+            SCORE AS score
             OPTIONAL MATCH (node)-[:REGISTERED_AT]->(a:Address)
             RETURN node AS company, a AS address, score
-            ORDER BY score DESC LIMIT 25
+            ORDER BY score DESC
             """,
             term=name,
         )
@@ -202,11 +204,17 @@ async def _search_people(name: str) -> list[dict]:
     edges are merged on `as_of`, so someone who has held the same stake through
     five filed years carries five edges to one company — counting edges would
     report them as owning five companies.
+
+    The row cap sits inside the SEARCH clause rather than at the end of the
+    query, because that is where the clause requires it. It therefore caps
+    index hits rather than output rows, which is the same number here: the
+    joins below collapse back to one row per person.
     """
     return await graph.run_read(
         """
-        CALL db.index.fulltext.queryNodes('person_names', $term)
-        YIELD node, score
+        MATCH (node:Person)
+        SEARCH node IN (FULLTEXT INDEX person_names FOR $term LIMIT 15)
+        SCORE AS score
         OPTIONAL MATCH (node)-[:SHAREHOLDER_OF]->(owned:Company)
         WITH node, score, collect(DISTINCT owned) AS owned
         OPTIONAL MATCH (node)-[:DIRECTOR_OF]->(led:Company)
@@ -221,7 +229,7 @@ async def _search_people(name: str) -> list[dict]:
                [c IN owned + [x IN led WHERE NOT x IN owned]
                   | c.denomination][0..4] AS companies,
                score
-        ORDER BY score DESC LIMIT 15
+        ORDER BY score DESC
         """,
         term=name,
     )
@@ -754,29 +762,35 @@ MAX_RESTORE_BYTES = 512 * 1024 * 1024
 
 @app.get("/api/backup")
 async def download_backup():
-    """Download the whole graph as a gzipped tar of the store directory.
+    """Download the whole graph as a native Relate `.rl` bundle.
 
-    The store is a directory rather than a single `.rl` bundle, so this is a
-    tar of it: unpack it anywhere and `relate` opens it directly, no OpenABox
-    needed. Everything is in there — nodes, relationships, constraints and the
-    fulltext indexes.
+    One file, produced by `relate clone`, holding nodes, relationships,
+    constraints and the fulltext indexes. Any Relate tool opens it directly —
+    `relate query --database openabox-graph-….rl` — with nothing to unpack and
+    no OpenABox needed.
+
+    Taking one does not interrupt anything: clone is consistent against a store
+    that is being written, and it reads the write-ahead log, so a company
+    ingested a second ago is in the file.
     """
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-    handle, path = tempfile.mkstemp(prefix="openabox-backup-", suffix=".tar.gz")
-    os.close(handle)
+    # `relate clone` refuses a destination that already exists, so hand it a
+    # path inside a fresh directory rather than a pre-created temp file.
+    workdir = tempfile.mkdtemp(prefix="openabox-backup-")
+    path = os.path.join(workdir, f"openabox-graph-{stamp}.rl")
     try:
         await graph.backup_to_file(path)
     except Exception as exc:
-        os.unlink(path)
+        shutil.rmtree(workdir, ignore_errors=True)
         logger.exception("Backup failed")
         raise HTTPException(status_code=500, detail=f"Backup failed: {exc}")
     return FileResponse(
         path,
-        media_type="application/gzip",
-        filename=f"openabox-graph-{stamp}.tar.gz",
-        # The response streams from a temporary file, so it is deleted after
+        media_type="application/octet-stream",
+        filename=os.path.basename(path),
+        # The response streams from a temporary file, so it is cleaned up after
         # the last byte goes out rather than before it.
-        background=BackgroundTask(lambda: os.path.exists(path) and os.unlink(path)),
+        background=BackgroundTask(lambda: shutil.rmtree(workdir, ignore_errors=True)),
     )
 
 
@@ -784,8 +798,10 @@ async def download_backup():
 async def upload_restore(request: Request):
     """Replace the whole graph with a previously downloaded backup.
 
-    The body is the raw .tar.gz, not a multipart form — that keeps the upload
-    streaming straight to disk and saves a dependency.
+    Takes a `.rl` bundle, and still takes the `.tar.gz` that versions 0.11.0
+    to 0.11.2 produced, so an older backup is not stranded. The body is the
+    raw file, not a multipart form — that keeps the upload streaming straight
+    to disk and saves a dependency.
 
     **This discards the current graph.** What protects you is not a
     confirmation dialog but the order of operations in `graph.restore_from_file`:
@@ -802,14 +818,14 @@ async def upload_restore(request: Request):
                     raise HTTPException(
                         status_code=413,
                         detail=(
-                            "That archive is larger than "
+                            "That file is larger than "
                             f"{MAX_RESTORE_BYTES // (1024 * 1024)} MB. The whole "
                             "graph is held in memory, so it would not open."
                         ),
                     )
                 out.write(chunk)
         if size == 0:
-            raise HTTPException(status_code=400, detail="No archive was uploaded.")
+            raise HTTPException(status_code=400, detail="No file was uploaded.")
         try:
             result = await graph.restore_from_file(path)
         except graph.RestoreError as exc:

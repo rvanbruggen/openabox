@@ -279,29 +279,31 @@
             <section id="about-data">
               <h3>Your copy of the graph</h3>
               <p>
-                The whole graph is one directory on disk, so a backup is a single
-                archive of it: nodes, relationships, constraints and indexes
-                together. Unpack it anywhere and Relate opens it directly —
-                OpenABox is not needed to read your own data.
+                A backup is a single <code>.rl</code> file — Relate's own
+                format — holding nodes, relationships, constraints and indexes
+                together. Any Relate tool opens it directly, so OpenABox is
+                not needed to read your own data:
               </p>
+              <pre class="cmd"><code>relate query --database openabox-graph-….rl</code></pre>
               <div class="about-data-actions">
                 <div class="data-action">
                   <h4>Download a backup</h4>
                   <p>
-                    A <code>.tar.gz</code> of the graph as it stands. Safe to run
-                    while you are using the app.
+                    The graph as it stands, including anything ingested a
+                    second ago. Nothing pauses while it is written.
                   </p>
                   <button type="button" id="backup-download">Download backup</button>
                 </div>
                 <div class="data-action data-action--grave">
                   <h4>Restore from a backup</h4>
                   <p>
-                    Replaces everything currently in the graph. The archive is
-                    opened and checked before anything is replaced, and the store
-                    it supersedes is kept as <code>graph.replaced</code>.
+                    Replaces everything currently in the graph. The file is
+                    opened and checked before anything is replaced, and the
+                    store it supersedes is kept as <code>graph.replaced</code>.
+                    Older <code>.tar.gz</code> backups still work.
                   </p>
                   <button type="button" id="restore-pick" class="secondary">Choose a backup file</button>
-                  <input type="file" id="restore-file" accept=".gz,.tgz,application/gzip" hidden>
+                  <input type="file" id="restore-file" accept=".rl,.gz,.tgz" hidden>
                 </div>
               </div>
               <p id="data-status" class="data-status" hidden></p>

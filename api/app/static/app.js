@@ -1324,7 +1324,7 @@ document.getElementById('backup-download').addEventListener('click', async (evt)
     if (!res.ok) throw new Error(((await res.json().catch(() => ({}))).detail) || res.statusText);
     const blob = await res.blob();
     const name = (res.headers.get('content-disposition') || '')
-      .match(/filename="([^"]+)"/)?.[1] || 'openabox-graph.tar.gz';
+      .match(/filename="([^"]+)"/)?.[1] || 'openabox-graph.rl';
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
